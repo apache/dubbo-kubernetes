@@ -41,4 +41,12 @@ _internal_default_values_not_set:
     # gateway.dubbo.apache.org/replicas annotation.
     replicaCount: 2
 
+  sdkAgent:
+    imagePullPolicy: IfNotPresent
+    defaultOtlpEndpoint: ""
+    images:
+      java: ""
+      python: ""
+      nodejs: ""
+
   configValidation: true
