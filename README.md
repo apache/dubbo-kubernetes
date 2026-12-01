@@ -22,6 +22,7 @@ Dubbo’s control plane provides an abstraction layer over the underlying cluste
 Dubbo component composition:
 
 - **dubbod** — Dubbo xDS control plane. It provides service discovery, configuration and certificate issuance.
+- **dubgateway** Dubbo delegation gateway.
 
 ## Repositories
 
@@ -35,11 +36,11 @@ Projects are distributed across the code directory repositories:
 
 - [triple](https://github.com/dubml/triple) — Defined the triple protocol used by the control plane.
 
-- [dubbod](https://github.com/dubml/dubbod) — The main code directory for the Dubbo control plane.
+- [dubbod](https://github.com/apache/dubbo-kubernetes/tree/master/dubbod) — The main code directory for the Dubbo control plane.
 
-- [dubboctl](https://github.com/dubml/dubboctl) — Provides dubboctl command line tools for control plane management and other operations.
+- [dubboctl](https://github.com/apache/dubbo-kubernetes/tree/master/dubboctl) — Provides dubboctl command line tools for control plane management and other operations.
 
-- [operator](https://github.com/dubml/operator) — Provides user friendly options for operating the service mesh.
+- [operator](https://github.com/apache/dubbo-kubernetes/tree/master/dubboop) — Provides user friendly options for operating the service mesh.
 
 ## License
 

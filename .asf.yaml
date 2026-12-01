@@ -20,16 +20,17 @@ notifications:
 
 github:
   homepage: "https://dubml.github.io"
-  description: "Build a native mesh using gRPC and xDS"
+  description: "Build a native service mesh using Triple and xDS"
   pull_requests:
     allow_auto_merge: true
   labels:
     - dubbo
-    - consul
+    - triple
     - kubernetes
     - service-mesh
     - microservice
     - microservices
+    - api-management
   features:
     # Enable issue management
     issues: true

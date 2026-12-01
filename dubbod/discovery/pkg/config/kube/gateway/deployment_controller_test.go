@@ -140,7 +140,7 @@ func TestGatewayReplicas(t *testing.T) {
 
 // TestInstalledGatewayReplicasRejectsUnusableSettings guards the mesh-wide
 // default: zero would make every gateway default to serving no traffic at all,
-// which is never what an operator means by "the default".
+// which is never what an dubboop means by "the default".
 func TestInstalledGatewayReplicasRejectsUnusableSettings(t *testing.T) {
 	if got := installedGatewayReplicas(); got < 1 {
 		t.Fatalf("installedGatewayReplicas() = %d, want at least 1", got)

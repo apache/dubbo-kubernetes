@@ -17,7 +17,7 @@
 package cli
 
 import (
-	"github.com/apache/dubbo-kubernetes/operator/pkg/util/ptr"
+	"github.com/apache/dubbo-kubernetes/dubboop/pkg/util/ptr"
 	"github.com/spf13/pflag"
 )
 

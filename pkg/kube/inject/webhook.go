@@ -34,7 +34,7 @@ import (
 	kubeApiAdmissionv1beta1 "k8s.io/api/admission/v1beta1"
 
 	"github.com/apache/dubbo-kubernetes/dubbod/discovery/pkg/model"
-	opconfig "github.com/apache/dubbo-kubernetes/operator/pkg/apis"
+	opconfig "github.com/apache/dubbo-kubernetes/dubboop/pkg/apis"
 	"github.com/apache/dubbo-kubernetes/pkg/config/constants"
 	"github.com/apache/dubbo-kubernetes/pkg/config/schema/gvk"
 	telemetryconfig "github.com/apache/dubbo-kubernetes/pkg/config/telemetry"
