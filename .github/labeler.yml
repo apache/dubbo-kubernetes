@@ -62,7 +62,7 @@ dubbod:
 
 operator:
   - changed-files:
-      - any-glob-to-any-file: 'operator/**'
+      - any-glob-to-any-file: 'dubboop/**'
 
 helm:
   - changed-files:

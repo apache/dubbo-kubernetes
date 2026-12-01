@@ -19,7 +19,7 @@ package kubetypes
 import (
 	"fmt"
 
-	"github.com/apache/dubbo-kubernetes/operator/pkg/util/ptr"
+	"github.com/apache/dubbo-kubernetes/dubboop/pkg/util/ptr"
 	"github.com/apache/dubbo-kubernetes/pkg/config"
 	"github.com/apache/dubbo-kubernetes/pkg/config/schema/gvk"
 	"github.com/apache/dubbo-kubernetes/pkg/typemap"

@@ -186,7 +186,7 @@ type (
 	TransformationMultiStatus[I, IStatus, O any] func(ctx HandlerContext, i I) (*IStatus, []O)
 	// TransformationSingleStatus represents a one-to-one relationship between I and O, along with an output Status about I.
 	TransformationSingleStatus[I, IStatus, O any] func(ctx HandlerContext, i I) (*IStatus, *O)
-	// TransformationEmptyToMulti represents a singleton operator that returns a set of objects. There are no inputs.
+	// TransformationEmptyToMulti represents a singleton dubboop that returns a set of objects. There are no inputs.
 	TransformationEmptyToMulti[T any] func(ctx HandlerContext) []T
 )
 

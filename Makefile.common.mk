@@ -32,7 +32,7 @@ PROTOC_VERSION         ?= v33.0
 PROTOC_GEN_GO_VERSION  ?= v1.36.11
 GOIMPORTS_VERSION      ?= latest
 TOOL_BIN               ?= $(CURDIR)/$(BIN_DIR)/tools
-OPERATOR_APIS_DIR      := operator/pkg/apis
+OPERATOR_APIS_DIR      := dubboop/pkg/apis
 
 HUB       ?= dubml
 TAG       ?= debug
@@ -122,7 +122,7 @@ generate-proto: ## Regenerate the operator values API from its .proto.
 		--go_out=. proto/values_types.proto
 	@# go_package is a full import path and protoc has no paths=source_relative
 	@# here, so the output lands under a mirrored directory tree.
-	mv $(OPERATOR_APIS_DIR)/dubbo.apache.org/dubbo/operator/pkg/apis/values_types.pb.go \
+	mv $(OPERATOR_APIS_DIR)/dubbo.apache.org/dubbo/dubboop/pkg/apis/values_types.pb.go \
 		$(OPERATOR_APIS_DIR)/values_types.pb.go
 	rm -rf $(OPERATOR_APIS_DIR)/dubbo.apache.org
 
