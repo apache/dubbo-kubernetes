@@ -57,6 +57,7 @@ import (
 	sec_model "github.com/apache/dubbo-kubernetes/pkg/model"
 	"github.com/apache/dubbo-kubernetes/pkg/network"
 	"github.com/apache/dubbo-kubernetes/pkg/spiffe"
+	"github.com/apache/dubbo-kubernetes/pkg/tracing"
 	"github.com/apache/dubbo-kubernetes/pkg/util/sets"
 	meshv1alpha1 "github.com/dubml/api/mesh/v1alpha1"
 	"github.com/fsnotify/fsnotify"
@@ -235,6 +236,9 @@ func NewServer(args *DubboArgs, initFuncs ...func(*Server)) (*Server, error) {
 	// Initialize monitoring server
 	if err := s.initMonitor(args.ServerOptions.HTTPAddr); err != nil {
 		return nil, fmt.Errorf("error initializing monitoring: %v", err)
+	}
+	if err := s.initTracing(); err != nil {
+		return nil, fmt.Errorf("error initializing tracing: %v", err)
 	}
 	// Debug endpoints (/debug/syncz etc.) share the monitoring mux and power
 	// `dubboctl proxy-status`.
@@ -420,11 +424,12 @@ func (s *Server) initSecureDiscoveryService(args *DubboArgs, trustDomain string)
 	s.secureGrpcAddress = args.ServerOptions.SecureGRPCAddr
 
 	interceptors := []grpc.UnaryServerInterceptor{
+		tracing.UnaryServerInterceptor(),
 		// setup server prometheus monitoring (as final interceptor in chain)
 		grpcprom.UnaryServerInterceptor,
 	}
 	opts := dubbogrpc.ServerOptions(args.KeepaliveOptions, interceptors...)
-	opts = append(opts, grpc.Creds(tlsCreds))
+	opts = append(opts, grpc.Creds(tlsCreds), grpc.ChainStreamInterceptor(tracing.StreamServerInterceptor()))
 
 	s.secureGrpcServer = grpc.NewServer(opts...)
 	s.XDSServer.Register(s.secureGrpcServer)
@@ -504,7 +509,8 @@ func (s *Server) initRegistryEventHandlers() {
 			configKind == kind.BackendTLSPolicy ||
 			configKind == kind.ReferenceGrant ||
 			configKind == kind.CircuitBreakerPolicy ||
-			configKind == kind.FaultInjectionPolicy
+			configKind == kind.FaultInjectionPolicy ||
+			configKind == kind.Telemetry
 
 		// Trigger ConfigUpdate to push changes to all connected proxies
 		pushRequest := &model.PushRequest{
@@ -670,10 +676,12 @@ func (s *Server) initServers(args *DubboArgs) {
 
 func (s *Server) initGrpcServer(options *dubbokeepalive.Options) {
 	interceptors := []grpc.UnaryServerInterceptor{
+		tracing.UnaryServerInterceptor(),
 		// setup server prometheus monitoring (as final interceptor in chain)
 		grpcprom.UnaryServerInterceptor,
 	}
 	grpcOptions := dubbogrpc.ServerOptions(options, interceptors...)
+	grpcOptions = append(grpcOptions, grpc.ChainStreamInterceptor(tracing.StreamServerInterceptor()))
 	s.grpcServer = grpc.NewServer(grpcOptions...)
 	s.XDSServer.Register(s.grpcServer)
 	reflection.Register(s.grpcServer)
