@@ -510,12 +510,6 @@ func addApplicationContainerConfig(pod *corev1.Pod, req InjectionParameters) err
 	if xdsAddr == "" {
 		xdsAddr = "dubbod.dubbo-system.svc:26012"
 	}
-	if pod.Annotations == nil {
-		pod.Annotations = map[string]string{}
-	}
-	if _, exists := pod.Annotations["cni.dubbo.apache.org/redirection"]; !exists {
-		pod.Annotations["cni.dubbo.apache.org/redirection"] = "enabled"
-	}
 	staticEnvs := []corev1.EnvVar{
 		{Name: InherentTripleBootstrapEnvName, Value: InherentTripleBootstrapPath},
 		{Name: "XDS_ADDRESS", Value: xdsAddr},

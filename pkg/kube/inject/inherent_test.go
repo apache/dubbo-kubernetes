@@ -208,10 +208,6 @@ func assertDirectXDSConnection(t *testing.T, pod *corev1.Pod, containerName, sec
 		t.Fatalf("prometheus scrape annotation = %q, want true", got)
 	}
 
-	if got := pod.Annotations["cni.dubbo.apache.org/redirection"]; got != "enabled" {
-		t.Fatalf("cni redirection annotation = %q, want enabled", got)
-	}
-
 	for _, want := range []struct {
 		name  string
 		value string
