@@ -101,6 +101,7 @@ type InjectionParameters struct {
 	valuesConfig        ValuesConfig
 	revision            string
 	telemetry           telemetryconfig.EffectiveTracing
+	sdkAgent            SDKAgentConfig
 	injectedAnnotations map[string]string
 }
 
@@ -294,6 +295,7 @@ func (wh *Webhook) injectPod(ar *kube.AdmissionReview, path string) *kube.Admiss
 		valuesConfig:        wh.valuesConfig,
 		injectedAnnotations: wh.Config.InjectedAnnotations,
 		telemetry:           effectiveTelemetry,
+		sdkAgent:            wh.Config.SDKAgent,
 		revision:            wh.revision,
 	}
 
@@ -571,18 +573,26 @@ func addApplicationContainerConfig(pod *corev1.Pod, req InjectionParameters) err
 			webhookLog.Infof("Injection: Added %s volume mount to application container %s", InherentXDSMountPath, container.Name)
 		}
 	}
+	if err := applySDKAgentInjection(pod, req); err != nil {
+		return err
+	}
 	return nil
 }
 
 func buildTelemetryEnvVars(pod *corev1.Pod, req InjectionParameters) []corev1.EnvVar {
 	var envs []corev1.EnvVar
+	sdkEnabled, _ := sdkAgentRequested(pod.Annotations)
+	endpoint := tracingOTLPEndpoint(req.telemetry)
+	if endpoint == "" && sdkEnabled && !(req.telemetry.Configured && req.telemetry.Disabled()) {
+		endpoint = strings.TrimSpace(req.sdkAgent.DefaultOTLPEndpoint)
+	}
+	deployMeta := req.deployMeta
+	if deployMeta.Name == "" {
+		deployMeta, _ = kube.GetDeployMetaFromPod(pod)
+	}
 	if req.telemetry.Configured && req.telemetry.Disabled() {
 		envs = append(envs, corev1.EnvVar{Name: "OTEL_TRACES_EXPORTER", Value: "none"})
-	} else if endpoint := tracingOTLPEndpoint(req.telemetry); endpoint != "" {
-		deployMeta := req.deployMeta
-		if deployMeta.Name == "" {
-			deployMeta, _ = kube.GetDeployMetaFromPod(pod)
-		}
+	} else if endpoint != "" {
 		envs = append(envs,
 			corev1.EnvVar{Name: "OTEL_TRACES_EXPORTER", Value: "otlp"},
 			corev1.EnvVar{Name: "OTEL_EXPORTER_OTLP_PROTOCOL", Value: "grpc"},
@@ -598,6 +608,31 @@ func buildTelemetryEnvVars(pod *corev1.Pod, req InjectionParameters) []corev1.En
 			corev1.EnvVar{Name: "OTEL_TRACES_SAMPLER", Value: "parentbased_traceidratio"},
 			corev1.EnvVar{Name: "OTEL_TRACES_SAMPLER_ARG", Value: req.telemetry.SamplingRatioString()},
 		)
+	}
+	if req.telemetry.MetricsConfigured {
+		if req.telemetry.MetricsEnabled() {
+			provider := req.telemetry.MetricsProvider()
+			if provider == "" || strings.EqualFold(provider, telemetryconfig.PrometheusProvider) {
+				envs = append(envs, corev1.EnvVar{Name: "OTEL_METRICS_EXPORTER", Value: "prometheus"})
+			} else {
+				envs = append(envs, corev1.EnvVar{Name: "OTEL_METRICS_EXPORTER", Value: "otlp"})
+			}
+		} else {
+			envs = append(envs, corev1.EnvVar{Name: "OTEL_METRICS_EXPORTER", Value: "none"})
+		}
+	}
+	if len(req.telemetry.Logging) > 0 {
+		logging := req.telemetry.Logging[0]
+		if logging.Disabled {
+			envs = append(envs, corev1.EnvVar{Name: "OTEL_LOGS_EXPORTER", Value: "none"})
+		} else if len(logging.Providers) > 0 {
+			if logEP := telemetryconfig.ProviderEndpoint(logging.Providers[0], constants.DubboSystemNamespace); logEP != "" {
+				envs = append(envs,
+					corev1.EnvVar{Name: "OTEL_LOGS_EXPORTER", Value: "otlp"},
+					corev1.EnvVar{Name: "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", Value: logEP},
+				)
+			}
+		}
 	}
 	if attrs := req.telemetry.ResourceAttributes(); attrs != "" {
 		envs = append(envs, corev1.EnvVar{Name: "OTEL_RESOURCE_ATTRIBUTES", Value: attrs})

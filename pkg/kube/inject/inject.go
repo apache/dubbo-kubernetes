@@ -66,6 +66,7 @@ type Config struct {
 	DefaultTemplates    []string            `json:"defaultTemplates"`
 	Aliases             map[string][]string `json:"aliases"`
 	Policy              InjectionPolicy     `json:"policy"`
+	SDKAgent            SDKAgentConfig      `json:"sdkAgent,omitempty"`
 }
 
 type TemplateData struct {

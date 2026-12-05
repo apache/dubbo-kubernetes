@@ -345,3 +345,51 @@ func ProviderEndpoint(provider, meshNamespace string) string {
 	}
 	return fmt.Sprintf("http://%s:%d", service, OTLPPort)
 }
+
+// TelemetryPolicy is the flattened control-plane observability policy pushed
+// to Proxyless Triple clients and SDK agents via xDS and Pod injection.
+type TelemetryPolicy struct {
+	TracingEnabled     bool              `json:"tracing_enabled"`
+	MetricsEnabled     bool              `json:"metrics_enabled"`
+	LoggingEnabled     bool              `json:"logging_enabled"`
+	SamplingRatio      float64           `json:"sampling_ratio"`
+	OTLPEndpoint       string            `json:"otlp_endpoint,omitempty"`
+	OTLPLogsEndpoint   string            `json:"otlp_logs_endpoint,omitempty"`
+	MetricsProvider    string            `json:"metrics_provider,omitempty"`
+	ResourceAttributes map[string]string `json:"resource_attributes,omitempty"`
+}
+
+func (t EffectiveTracing) HasAnyConfig() bool {
+	return t.Configured || t.MetricsConfigured || len(t.Logging) > 0 || len(t.Tags) > 0
+}
+
+func (t EffectiveTracing) ToPolicy(meshNamespace string) TelemetryPolicy {
+	policy := TelemetryPolicy{
+		TracingEnabled: t.Configured && !t.Disabled(),
+		MetricsEnabled: t.MetricsEnabled(),
+		SamplingRatio:  t.SamplingPercentage() / 100.0,
+	}
+	if policy.TracingEnabled {
+		policy.OTLPEndpoint = ProviderEndpoint(t.Provider(), meshNamespace)
+	}
+	if policy.MetricsEnabled {
+		policy.MetricsProvider = t.MetricsProvider()
+		if policy.MetricsProvider == "" {
+			policy.MetricsProvider = PrometheusProvider
+		}
+	}
+	if len(t.Logging) > 0 {
+		logging := t.Logging[0]
+		policy.LoggingEnabled = !logging.Disabled
+		if policy.LoggingEnabled && len(logging.Providers) > 0 {
+			policy.OTLPLogsEndpoint = ProviderEndpoint(logging.Providers[0], meshNamespace)
+		}
+	}
+	if len(t.Tags) > 0 {
+		policy.ResourceAttributes = make(map[string]string, len(t.Tags))
+		for _, tag := range t.Tags {
+			policy.ResourceAttributes[tag.Name] = tag.Value
+		}
+	}
+	return policy
+}

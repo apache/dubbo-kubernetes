@@ -49,6 +49,8 @@ type Bootstrap struct {
 	CertProviders              map[string]CertificateProvider `json:"certificate_providers,omitempty"`
 	Keepalive                  *KeepaliveConfig               `json:"dubbo_grpc_keepalive,omitempty"`
 	ServerListenerNameTemplate string                         `json:"server_listener_resource_name_template,omitempty"`
+	Telemetry                  *TelemetryConfig               `json:"telemetry,omitempty"`
+	SDKAgent                   *SDKAgentConfig                `json:"sdk_agent,omitempty"`
 }
 
 type GenerateBootstrapOptions struct {
@@ -56,6 +58,23 @@ type GenerateBootstrapOptions struct {
 	XdsUdsPath       string
 	DiscoveryAddress string
 	CertDir          string
+	Telemetry        *TelemetryConfig
+	SDKAgent         *SDKAgentConfig
+}
+
+type TelemetryConfig struct {
+	TracingEnabled     bool              `json:"tracing_enabled"`
+	MetricsEnabled     bool              `json:"metrics_enabled"`
+	LoggingEnabled     bool              `json:"logging_enabled"`
+	OTLPEndpoint       string            `json:"otlp_endpoint,omitempty"`
+	OTLPLogsEndpoint   string            `json:"otlp_logs_endpoint,omitempty"`
+	SamplingRatio      float64           `json:"sampling_ratio,omitempty"`
+	ResourceAttributes map[string]string `json:"resource_attributes,omitempty"`
+}
+
+type SDKAgentConfig struct {
+	Runtime string `json:"runtime,omitempty"`
+	Version string `json:"version,omitempty"`
 }
 
 type CertificateProvider struct {
@@ -145,6 +164,8 @@ func GenerateBootstrap(opts GenerateBootstrapOptions) (*Bootstrap, error) {
 		},
 		Keepalive:                  DefaultKeepaliveConfig(),
 		ServerListenerNameTemplate: ServerListenerNameTemplate,
+		Telemetry:                  opts.Telemetry,
+		SDKAgent:                   opts.SDKAgent,
 	}
 
 	if opts.CertDir != "" {

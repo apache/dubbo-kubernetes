@@ -90,3 +90,38 @@ func TestGenerateBootstrapUsesInsecureForUDS(t *testing.T) {
 		t.Fatalf("channel_creds type = %q, want %q", got, want)
 	}
 }
+
+func TestGenerateBootstrapIncludesTelemetryAndSDKAgent(t *testing.T) {
+	bootstrap, err := GenerateBootstrap(GenerateBootstrapOptions{
+		Node: &pkgmodel.Node{
+			ID:       "inherent~10.0.0.1~app.default~default.svc.cluster.local",
+			Metadata: &pkgmodel.BootstrapNodeMetadata{},
+		},
+		DiscoveryAddress: "dubbod.dubbo-system.svc:26012",
+		CertDir:          "/etc/dubbo/proxy",
+		Telemetry: &TelemetryConfig{
+			TracingEnabled:   true,
+			MetricsEnabled:   true,
+			LoggingEnabled:   true,
+			OTLPEndpoint:     "http://opentelemetry-collector.dubbo-system.svc:4317",
+			OTLPLogsEndpoint: "http://opentelemetry-collector.dubbo-system.svc:4317",
+			SamplingRatio:    0.25,
+			ResourceAttributes: map[string]string{
+				"env": "prod",
+			},
+		},
+		SDKAgent: &SDKAgentConfig{
+			Runtime: "java",
+			Version: "0.5.0",
+		},
+	})
+	if err != nil {
+		t.Fatalf("GenerateBootstrap() failed: %v", err)
+	}
+	if bootstrap.Telemetry == nil || !bootstrap.Telemetry.TracingEnabled || bootstrap.Telemetry.SamplingRatio != 0.25 {
+		t.Fatalf("unexpected telemetry config: %+v", bootstrap.Telemetry)
+	}
+	if bootstrap.SDKAgent == nil || bootstrap.SDKAgent.Runtime != "java" || bootstrap.SDKAgent.Version != "0.5.0" {
+		t.Fatalf("unexpected sdk_agent config: %+v", bootstrap.SDKAgent)
+	}
+}
