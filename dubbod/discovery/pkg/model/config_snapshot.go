@@ -28,8 +28,10 @@ import (
 
 	"github.com/apache/dubbo-kubernetes/dubbod/discovery/pkg/serviceregistry/provider"
 	"github.com/apache/dubbo-kubernetes/pkg/config"
+	"github.com/apache/dubbo-kubernetes/pkg/config/constants"
 	"github.com/apache/dubbo-kubernetes/pkg/config/host"
 	"github.com/apache/dubbo-kubernetes/pkg/config/schema/kind"
+	telemetryconfig "github.com/apache/dubbo-kubernetes/pkg/config/telemetry"
 	"github.com/apache/dubbo-kubernetes/pkg/config/visibility"
 	"github.com/apache/dubbo-kubernetes/pkg/slices"
 	"github.com/apache/dubbo-kubernetes/pkg/spiffe"
@@ -56,6 +58,7 @@ type ConfigSnapshot struct {
 	faultInjectionIndex    faultInjectionPolicyIndex
 	serviceAccounts        map[serviceAccountKey][]string
 	AuthenticationPolicies *AuthenticationPolicies
+	telemetryResources     []telemetryconfig.Resource
 }
 
 type serviceAccountKey struct {
@@ -302,6 +305,7 @@ func (ps *ConfigSnapshot) createNewContext(env *Environment) {
 	ps.initBackendTLSPolicies(env)
 	ps.initFaultInjectionPolicies(env)
 	ps.initAuthenticationPolicies(env)
+	ps.initTelemetryPolicies(env)
 }
 
 func (ps *ConfigSnapshot) updateContext(env *Environment, oldSnapshot *ConfigSnapshot, change *ConfigChange) {
@@ -390,6 +394,13 @@ func (ps *ConfigSnapshot) updateContext(env *Environment, oldSnapshot *ConfigSna
 	} else {
 		ps.AuthenticationPolicies = oldSnapshot.AuthenticationPolicies
 	}
+
+	telemetryChanged := change != nil && (change.Full || HasConfigsOfKind(change.ConfigsUpdated, kind.Telemetry))
+	if telemetryChanged || oldSnapshot == nil {
+		ps.initTelemetryPolicies(env)
+	} else {
+		ps.telemetryResources = oldSnapshot.telemetryResources
+	}
 }
 
 func authPolicyKindsChanged(configs sets.Set[ConfigKey]) bool {
@@ -404,6 +415,46 @@ func (ps *ConfigSnapshot) initAuthenticationPolicies(env *Environment) {
 		return
 	}
 	ps.AuthenticationPolicies = initAuthenticationPolicies(env)
+}
+
+func (ps *ConfigSnapshot) initTelemetryPolicies(env *Environment) {
+	if env == nil || env.ConfigStore == nil {
+		ps.telemetryResources = nil
+		return
+	}
+	ps.telemetryResources = telemetryconfig.ResourcesFromConfigs(env.List(gvk.Telemetry, NamespaceAll))
+}
+
+func (ps *ConfigSnapshot) SetTelemetryResources(resources []telemetryconfig.Resource) {
+	if ps == nil {
+		return
+	}
+	ps.telemetryResources = resources
+}
+
+func (ps *ConfigSnapshot) TelemetryForProxy(proxy *Proxy) telemetryconfig.EffectiveTracing {
+	if ps == nil || len(ps.telemetryResources) == 0 {
+		return telemetryconfig.EffectiveTracing{}
+	}
+	var ns string
+	var labels map[string]string
+	if proxy != nil {
+		if proxy.Metadata != nil {
+			ns = proxy.Metadata.Namespace
+		}
+		if ns == "" {
+			ns = proxy.ConfigNamespace
+		}
+		if proxy.XdsNode != nil && proxy.XdsNode.Metadata != nil {
+			if rawLabels := proxy.XdsNode.Metadata.GetFields()["LABELS"].GetStructValue(); rawLabels != nil {
+				labels = make(map[string]string, len(rawLabels.GetFields()))
+				for k, v := range rawLabels.GetFields() {
+					labels[k] = v.GetStringValue()
+				}
+			}
+		}
+	}
+	return telemetryconfig.Resolve(ps.telemetryResources, constants.DubboSystemNamespace, ns, labels)
 }
 
 func (ps *ConfigSnapshot) InboundMTLSModeForProxy(proxy *Proxy, port uint32) MutualTLSMode {

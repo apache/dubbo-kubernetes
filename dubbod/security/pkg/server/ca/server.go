@@ -24,14 +24,30 @@ import (
 	"github.com/apache/dubbo-kubernetes/dubbod/security/pkg/pki/ca"
 	caerror "github.com/apache/dubbo-kubernetes/dubbod/security/pkg/pki/error"
 	"github.com/apache/dubbo-kubernetes/dubbod/security/pkg/pki/util"
+	"github.com/apache/dubbo-kubernetes/pkg/monitoring"
 	"github.com/apache/dubbo-kubernetes/pkg/security"
+	"github.com/apache/dubbo-kubernetes/pkg/tracing"
 	pb "github.com/dubml/api/security/v1alpha3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-var serverCaLog = log.RegisterScope("serverca", "Aegis server log")
+var (
+	serverCaLog = log.RegisterScope("serverca", "Aegis server log")
+
+	caResultLabel = monitoring.CreateLabel("result")
+	caCSRTotal    = monitoring.NewSum(
+		"dubbod_ca_csr_requests_total",
+		"Total number of certificate signing requests handled by dubbod CA.",
+		monitoring.WithLabels("result"),
+	)
+	caCSRLatency = monitoring.NewDistribution(
+		"dubbod_ca_csr_latency_seconds",
+		"Latency distribution in seconds for dubbod CA CreateCertificate RPCs.",
+		[]float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5},
+	)
+)
 
 type Server struct {
 	pb.UnimplementedDubboCertificateServiceServer
@@ -61,8 +77,18 @@ func (s *Server) Register(grpcServer *grpc.Server) {
 }
 
 func (s *Server) CreateCertificate(ctx context.Context, request *pb.DubboCertificateRequest) (*pb.DubboCertificateResponse, error) {
+	start := time.Now()
+	ctx, span := tracing.StartSpan(ctx, "ca.create_certificate")
+	defer func() {
+		caCSRLatency.Record(time.Since(start).Seconds())
+		span.End()
+	}()
+
 	caller, err := s.authenticate(ctx)
 	if err != nil {
+		caCSRTotal.With(caResultLabel.Value("auth_error")).Increment()
+		span.RecordError(err)
+		span.SetAttribute("ca.result", "auth_error")
 		return nil, status.Error(codes.Unauthenticated, "request authenticate failure")
 	}
 
@@ -74,6 +100,9 @@ func (s *Server) CreateCertificate(ctx context.Context, request *pb.DubboCertifi
 	}
 	crMetadata := request.Metadata.GetFields()
 	certSigner := crMetadata[security.CertSigner].GetStringValue()
+	if certSigner != "" {
+		span.SetAttribute("ca.signer", certSigner)
+	}
 	_, _, certChainBytes, rootCertBytes := s.ca.GetCAKeyCertBundle().GetAll()
 	certOpts := ca.CertOpts{
 		SubjectIDs: sans,
@@ -91,6 +120,9 @@ func (s *Server) CreateCertificate(ctx context.Context, request *pb.DubboCertifi
 		respCertChain, signErr = s.ca.SignWithCertChain([]byte(request.Csr), certOpts)
 	}
 	if signErr != nil {
+		caCSRTotal.With(caResultLabel.Value("sign_error")).Increment()
+		span.RecordError(signErr)
+		span.SetAttribute("ca.result", "sign_error")
 		serverCaLog.Errorf("CSR signing error: %v", signErr.Error())
 		if caErr, ok := signErr.(*caerror.Error); ok {
 			return nil, status.Errorf(caErr.HTTPErrorCode(), "CSR signing error (%v)", caErr)
@@ -116,7 +148,8 @@ func (s *Server) CreateCertificate(ctx context.Context, request *pb.DubboCertifi
 		response.CertChain = append(response.CertChain, string(rootCertBytes))
 	}
 	serverCaLog.Debugf("Responding with cert chain, %q", response.CertChain)
-	// TODO Inc
+	caCSRTotal.With(caResultLabel.Value("success")).Increment()
+	span.SetAttribute("ca.result", "success")
 	serverCaLog.Debugf("CSR successfully signed, sans %v.", sans)
 	return response, nil
 }
