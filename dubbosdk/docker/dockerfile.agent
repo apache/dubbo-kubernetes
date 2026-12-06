@@ -13,16 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- if $.Values.defaults}}
-{{ fail (cat
-  "`--set defaults.foo=bar` with `--set foo=bar`. Defaults set:\n"
-  ($.Values.defaults | toYaml |nindent 4) ) }}
-{{- end }}
+# Lightweight initContainer image whose sole job is copying dubbo-sdk-agent.jar
+# into the shared emptyDir volume (/var/run/dubbo/sdk-agent) and exiting so the
+# workload Pod stays 1/1 in pure Proxyless mode.
+ARG BUILDER_IMAGE=maven:3.9.9-eclipse-temurin-17-alpine
+ARG BASE_IMAGE=busybox:1.36-musl
 
-{{- if hasKey $.Values "global" }}
-{{- fail "dubbod chart no longer supports global; move its fields to the values root" }}
-{{- end }}
+FROM ${BUILDER_IMAGE} AS builder
+WORKDIR /src
+COPY dubbosdk/java/pom.xml ./pom.xml
+COPY dubbosdk/java/src ./src
+RUN mvn -B -DskipTests package
 
-{{- $defaults := $.Values._internal_default_values_not_set }}
-{{- $_ := unset $.Values "_internal_default_values_not_set" }}
-{{- $b := set $ "Values" (mustMergeOverwrite $defaults $.Values) }}
+FROM ${BASE_IMAGE}
+WORKDIR /agent
+COPY --from=builder /src/target/dubbo-sdk-agent.jar /agent/dubbo-sdk-agent.jar
+USER 65532:65532
+ENTRYPOINT ["cp", "/agent/dubbo-sdk-agent.jar", "/var/run/dubbo/sdk-agent/dubbo-sdk-agent.jar"]

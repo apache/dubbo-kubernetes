@@ -110,10 +110,8 @@ func TestSDKAgentInjectJavaRuntime(t *testing.T) {
 				DiscoveryAddress: "dubbod.dubbo-system.svc:26012",
 			},
 		},
-		sdkAgent: SDKAgentConfig{
-			Images: map[string]string{
-				SDKAgentRuntimeJava: "registry.example.com/dubbo-sdk-agent-java:0.5.0",
-			},
+		agentConfig: SDKAgentConfig{
+			Image:               "registry.example.com/dubbo-sdk-agent-java:0.5.0",
 			ImagePullPolicy:     "Always",
 			DefaultOTLPEndpoint: "http://opentelemetry-collector.dubbo-system.svc:4317",
 		},
@@ -190,7 +188,7 @@ func TestSDKAgentInjectNodeAndPythonRuntimes(t *testing.T) {
 			existingEnv: corev1.EnvVar{Name: "NODE_OPTIONS", Value: "--max-old-space-size=1024"},
 			wantEnvName: "NODE_OPTIONS",
 			wantEnvVal:  "--require /var/run/dubbo/sdk-agent/preload.js --max-old-space-size=1024",
-			wantImage:   DefaultSDKAgentNodeJSImage,
+			wantImage:   "registry.example.com/custom-node-agent:test",
 		},
 		{
 			name:        "python",
@@ -198,7 +196,7 @@ func TestSDKAgentInjectNodeAndPythonRuntimes(t *testing.T) {
 			existingEnv: corev1.EnvVar{Name: "PYTHONPATH", Value: "/app/lib"},
 			wantEnvName: "PYTHONPATH",
 			wantEnvVal:  "/var/run/dubbo/sdk-agent/python:/app/lib",
-			wantImage:   DefaultSDKAgentPythonImage,
+			wantImage:   "registry.example.com/custom-python-agent:test",
 		},
 	}
 
@@ -210,6 +208,7 @@ func TestSDKAgentInjectNodeAndPythonRuntimes(t *testing.T) {
 					Namespace: "default",
 					Annotations: map[string]string{
 						SDKAgentRuntimeAnnotation: tc.runtime,
+						SDKAgentImageAnnotation:   tc.wantImage,
 					},
 				},
 				Spec: corev1.PodSpec{
@@ -225,6 +224,9 @@ func TestSDKAgentInjectNodeAndPythonRuntimes(t *testing.T) {
 				requestUID:      types.UID("req-" + tc.name),
 				templates:       templates,
 				defaultTemplate: []string{InherentTripleTemplateName},
+				agentConfig: SDKAgentConfig{
+					Image: "registry.example.com/shared-agent:test",
+				},
 			})
 			if len(patched.Spec.InitContainers) != 1 || patched.Spec.InitContainers[0].Image != tc.wantImage {
 				t.Fatalf("unexpected initContainers: %+v", patched.Spec.InitContainers)
@@ -350,26 +352,31 @@ func TestSDKAgentInjectValidationAndOptOut(t *testing.T) {
 	}
 }
 
-func TestUnmarshalConfigWithSDKAgent(t *testing.T) {
-	raw := []byte(`
-defaultTemplates: [triple-engine]
-policy: enabled
-sdkAgent:
-  imagePullPolicy: Always
-  defaultOtlpEndpoint: http://otel.dubbo-system.svc:4317
-  images:
-    java: dubml/dubbo-sdk-agent-java:0.5.0
-templates:
-  triple-engine: |
-    metadata:
-      annotations:
-        dubbo.apache.org/rev: default
-`)
-	cfg, err := UnmarshalConfig(raw)
+func TestUnmarshalConfigWithAgent(t *testing.T) {
+	cfg, err := UnmarshalConfig([]byte(`
+agent:
+  imagePullPolicy: Never
+  image: repo/new:1
+`))
 	if err != nil {
-		t.Fatalf("UnmarshalConfig() failed: %v", err)
+		t.Fatal(err)
 	}
-	if cfg.SDKAgent.ImagePullPolicy != "Always" || cfg.SDKAgent.Images["java"] != "dubml/dubbo-sdk-agent-java:0.5.0" {
-		t.Fatalf("unexpected sdkAgent config: %+v", cfg.SDKAgent)
+	if cfg.Agent.ImagePullPolicy != "Never" || cfg.Agent.Image != "repo/new:1" {
+		t.Fatalf("unexpected agent config: %+v", cfg.Agent)
+	}
+}
+
+func TestSDKAgentSharedImageRequiresBundledRuntime(t *testing.T) {
+	cfg, err := UnmarshalConfig([]byte("agent:\n  image: registry.example.com/shared-agent:test\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := defaultSDKAgentImage(SDKAgentRuntimeJava, cfg.Agent); got != cfg.Agent.Image || got == "" {
+		t.Fatalf("Java should use the shared image, got %q", got)
+	}
+	for _, runtime := range []string{SDKAgentRuntimePython, SDKAgentRuntimeNodeJS, SDKAgentRuntimeGo} {
+		if got := defaultSDKAgentImage(runtime, cfg.Agent); got != "" {
+			t.Fatalf("%s must not automatically use the Java-only shared image, got %q", runtime, got)
+		}
 	}
 }

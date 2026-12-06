@@ -66,7 +66,7 @@ type Config struct {
 	DefaultTemplates    []string            `json:"defaultTemplates"`
 	Aliases             map[string][]string `json:"aliases"`
 	Policy              InjectionPolicy     `json:"policy"`
-	SDKAgent            SDKAgentConfig      `json:"sdkAgent,omitempty"`
+	Agent               SDKAgentConfig      `json:"agent,omitempty"`
 }
 
 type TemplateData struct {
@@ -169,7 +169,7 @@ func FindContainer(name string, containers []corev1.Container) *corev1.Container
 func UnmarshalConfig(yml []byte) (Config, error) {
 	var injectConfig Config
 	if err := yaml.Unmarshal(yml, &injectConfig); err != nil {
-		return injectConfig, fmt.Errorf("failed to unmarshal injection template: %v", err)
+		return injectConfig, fmt.Errorf("failed to unmarshal injection template: %w", err)
 	}
 
 	var err error

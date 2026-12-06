@@ -13,42 +13,42 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ .DeploymentName }}-bootstrap
-  namespace: {{ .Gateway.Namespace }}
+  name: ""
+  namespace: ""
   labels:
     app.kubernetes.io/name: gateway
-    app.kubernetes.io/instance: {{ .DeploymentName }}
+    app.kubernetes.io/instance: ""
     app.kubernetes.io/managed-by: dubbod
-    gateway.networking.k8s.io/gateway-name: {{ .Gateway.Name }}
+    gateway.networking.k8s.io/gateway-name: ""
 data:
-  bootstrap.json: |
-{{ .BootstrapConfig | indent 4 }}
+  bootstrap.json: ""
 ---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ .ServiceAccount }}
-  namespace: {{ .Gateway.Namespace }}
+  name: ""
+  namespace: ""
   labels:
     app.kubernetes.io/name: gateway
-    app.kubernetes.io/instance: {{ .DeploymentName }}
+    app.kubernetes.io/instance: ""
     app.kubernetes.io/managed-by: dubbod
-    gateway.networking.k8s.io/gateway-name: {{ .Gateway.Name }}
+    gateway.networking.k8s.io/gateway-name: ""
 automountServiceAccountToken: true
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ .ServiceAccount }}-credentials
-  namespace: {{ .Gateway.Namespace }}
+  name: ""
+  namespace: ""
   labels:
     app.kubernetes.io/name: gateway
-    app.kubernetes.io/instance: {{ .DeploymentName }}
+    app.kubernetes.io/instance: ""
     app.kubernetes.io/managed-by: dubbod
-    gateway.networking.k8s.io/gateway-name: {{ .Gateway.Name }}
+    gateway.networking.k8s.io/gateway-name: ""
 rules:
 - apiGroups: [""]
   resources: ["secrets"]
@@ -57,57 +57,56 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ .ServiceAccount }}-credentials
-  namespace: {{ .Gateway.Namespace }}
+  name: ""
+  namespace: ""
   labels:
     app.kubernetes.io/name: gateway
-    app.kubernetes.io/instance: {{ .DeploymentName }}
+    app.kubernetes.io/instance: ""
     app.kubernetes.io/managed-by: dubbod
-    gateway.networking.k8s.io/gateway-name: {{ .Gateway.Name }}
+    gateway.networking.k8s.io/gateway-name: ""
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ .ServiceAccount }}-credentials
+  name: ""
 subjects:
 - kind: ServiceAccount
-  name: {{ .ServiceAccount }}
-  namespace: {{ .Gateway.Namespace }}
+  name: ""
+  namespace: ""
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ .DeploymentName }}
-  namespace: {{ .Gateway.Namespace }}
+  name: ""
+  namespace: ""
   labels:
     app.kubernetes.io/name: gateway
-    app.kubernetes.io/instance: {{ .DeploymentName }}
+    app.kubernetes.io/instance: ""
     app.kubernetes.io/managed-by: dubbod
-    gateway.networking.k8s.io/gateway-name: {{ .Gateway.Name }}
+    gateway.networking.k8s.io/gateway-name: ""
 spec:
-  replicas: {{ .Replicas }}
+  replicas: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: gateway
-      app.kubernetes.io/instance: {{ .DeploymentName }}
+      app.kubernetes.io/instance: ""
   template:
     metadata:
       labels:
         app.kubernetes.io/name: gateway
-        app.kubernetes.io/instance: {{ .DeploymentName }}
+        app.kubernetes.io/instance: ""
         app.kubernetes.io/managed-by: dubbod
         gateway.dubbo.apache.org/managed: dubbo.apache.org-gateway-controller
-        gateway.networking.k8s.io/gateway-name: {{ .Gateway.Name }}
+        gateway.networking.k8s.io/gateway-name: ""
         inherent.dubbo.apache.org/inject: "true"
       annotations:
-        dubbo.apache.org/rev: {{ .Revision | quote }}
-        gateway.dubbo.apache.org/bootstrap-hash: {{ .BootstrapConfigHash | quote }}
+        dubbo.apache.org/rev: ""
+        gateway.dubbo.apache.org/bootstrap-hash: ""
         inject.dubbo.apache.org/templates: triple-engine
         prometheus.io/scrape: "true"
         prometheus.io/path: /metrics
         prometheus.io/port: "26021"
     spec:
-      serviceAccountName: {{ .ServiceAccount }}
-{{- if gt (int .Replicas) 1 }}
+      serviceAccountName: ""
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
@@ -117,7 +116,7 @@ spec:
                 labelSelector:
                   matchLabels:
                     app.kubernetes.io/name: gateway
-                    app.kubernetes.io/instance: {{ .DeploymentName }}
+                    app.kubernetes.io/instance: ""
       # Advisory spread: a single-node or single-zone cluster still schedules
       # every replica rather than leaving the gateway short.
       topologySpreadConstraints:
@@ -127,18 +126,17 @@ spec:
           labelSelector:
             matchLabels:
               app.kubernetes.io/name: gateway
-              app.kubernetes.io/instance: {{ .DeploymentName }}
+              app.kubernetes.io/instance: ""
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: ScheduleAnyway
           labelSelector:
             matchLabels:
               app.kubernetes.io/name: gateway
-              app.kubernetes.io/instance: {{ .DeploymentName }}
-{{- end }}
+              app.kubernetes.io/instance: ""
       containers:
       - name: gateway
-        image: {{ .GatewayImage }}
+        image: ""
         imagePullPolicy: IfNotPresent
         env:
         - name: GATEWAY_BOOTSTRAP
@@ -148,39 +146,27 @@ spec:
         - name: GATEWAY_UI_ADDR
           value: 0.0.0.0:26021
         - name: GATEWAY_NAME
-          value: {{ .Gateway.Name | quote }}
+          value: ""
         - name: GATEWAY_OTEL_SERVICE_NAME
-          value: {{ .OtelServiceName | quote }}
+          value: ""
         - name: GATEWAY_OTEL_SAMPLING_PERCENTAGE
-          value: {{ .OtelSampling | quote }}
-{{- if .OtelTags }}
+          value: ""
         - name: GATEWAY_OTEL_TAGS
-          value: {{ .OtelTags | quote }}
-{{- end }}
-{{- if .OtelEndpoint }}
+          value: ""
         - name: GATEWAY_OTEL_ENDPOINT
-          value: {{ .OtelEndpoint | quote }}
-{{- end }}
-{{- if .OtelLogsEndpoint }}
+          value: ""
         - name: GATEWAY_OTEL_LOGS_ENDPOINT
-          value: {{ .OtelLogsEndpoint | quote }}
-{{- end }}
+          value: ""
         - name: GATEWAY_ACCESS_LOG
-          value: {{ .AccessLog | quote }}
+          value: ""
         - name: GATEWAY_ACCESS_LOG_FORMAT
-          value: {{ .AccessLogFormat | quote }}
-{{- if .AccessLogMode }}
+          value: ""
         - name: GATEWAY_ACCESS_LOG_MODE
-          value: {{ .AccessLogMode | quote }}
-{{- end }}
-{{- if .AccessLogFilter }}
+          value: ""
         - name: GATEWAY_ACCESS_LOG_FILTER
-          value: {{ .AccessLogFilter | quote }}
-{{- end }}
-{{- if .AccessLogTags }}
+          value: ""
         - name: GATEWAY_ACCESS_LOG_TAGS
-          value: {{ .AccessLogTags | quote }}
-{{- end }}
+          value: ""
         - name: POD_NAME
           valueFrom:
             fieldRef:
@@ -236,7 +222,7 @@ spec:
       volumes:
       - name: bootstrap
         configMap:
-          name: {{ .DeploymentName }}-bootstrap
+          name: ""
           items:
           - key: bootstrap.json
             path: bootstrap.json
@@ -244,45 +230,34 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ .DeploymentName }}
-  namespace: {{ .Gateway.Namespace }}
+  name: ""
+  namespace: ""
   labels:
     app.kubernetes.io/name: gateway
-    app.kubernetes.io/instance: {{ .DeploymentName }}
+    app.kubernetes.io/instance: ""
     app.kubernetes.io/managed-by: dubbod
-    gateway.networking.k8s.io/gateway-name: {{ .Gateway.Name }}
+    gateway.networking.k8s.io/gateway-name: ""
     inherent.dubbo.apache.org/inject: "false"
 spec:
-  type: {{ .ServiceType }}
+  type: ""
   selector:
     app.kubernetes.io/name: gateway
-    app.kubernetes.io/instance: {{ .DeploymentName }}
-  ports:
-{{- range .Ports }}
-  - name: {{ .Name }}
-    port: {{ .Port }}
-    targetPort: {{ .TargetPort }}
-{{- if gt (int .NodePort) 0 }}
-    nodePort: {{ .NodePort }}
-{{- end }}
-    protocol: {{ .Protocol | default "TCP" }}
-{{- end }}
-{{- if gt (int .Replicas) 1 }}
+    app.kubernetes.io/instance: ""
+  ports: []
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ .DeploymentName }}
-  namespace: {{ .Gateway.Namespace }}
+  name: ""
+  namespace: ""
   labels:
     app.kubernetes.io/name: gateway
-    app.kubernetes.io/instance: {{ .DeploymentName }}
+    app.kubernetes.io/instance: ""
     app.kubernetes.io/managed-by: dubbod
-    gateway.networking.k8s.io/gateway-name: {{ .Gateway.Name }}
+    gateway.networking.k8s.io/gateway-name: ""
 spec:
   minAvailable: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: gateway
-      app.kubernetes.io/instance: {{ .DeploymentName }}
-{{- end }}
+      app.kubernetes.io/instance: ""

@@ -26,7 +26,7 @@ keywords:
   - dubbo-discovery
   - dubbo-control-plane
 version: 0.4.7
-appVersion: "arm64"
+appVersion: "debug"
 maintainers:
   - name: mfordjody
     email: zhongxjian@apache.org

@@ -646,6 +646,9 @@ func formatGatewayServicePorts(ports []corev1.ServicePort) string {
 
 func (d *DeploymentController) render(templateName string, mi TemplateInput) ([]string, error) {
 	cfg := d.injectConfig()
+	if raw := cfg.RawTemplates[templateName]; templateName == "gateway" && isGatewayYAMLBase(raw) {
+		return renderGatewayYAMLBase(raw, mi)
+	}
 
 	if cfg.Templates == nil {
 		logger.Warnf("templates map is nil, webhook config may not be initialized yet")

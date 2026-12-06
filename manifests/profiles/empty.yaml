@@ -21,3 +21,4 @@ spec:
       enabled: false
     dubbod:
       enabled: false
+  values: {}

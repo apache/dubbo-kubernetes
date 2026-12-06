@@ -13,8 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- $defaults := .Values._internal_default_values_not_set | default dict }}
-{{- $replicaCount := int (coalesce .Values.replicaCount $defaults.replicaCount 1) }}
+{{- $replicaCount := int (coalesce .Values.replicaCount 1) }}
 {{- if gt $replicaCount 1 }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
