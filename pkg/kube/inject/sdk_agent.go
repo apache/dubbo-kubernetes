@@ -37,6 +37,7 @@ const (
 	SDKAgentRuntimePython = "python"
 	SDKAgentRuntimeNodeJS = "nodejs"
 	SDKAgentRuntimeGo     = "go"
+	SDKAgentRuntimeRust   = "rust"
 
 	SDKAgentVolumeName        = "dubbo-sdk-agent"
 	SDKAgentMountPath         = "/var/run/dubbo/sdk-agent"
@@ -82,10 +83,10 @@ func validateSDKAgentBool(value string) error {
 
 func validateSDKAgentRuntime(value string) error {
 	switch normalizeSDKAgentRuntime(value) {
-	case "", SDKAgentRuntimeJava, SDKAgentRuntimePython, SDKAgentRuntimeNodeJS, SDKAgentRuntimeGo:
+	case "", SDKAgentRuntimeJava, SDKAgentRuntimePython, SDKAgentRuntimeNodeJS, SDKAgentRuntimeGo, SDKAgentRuntimeRust:
 		return nil
 	default:
-		return fmt.Errorf("unsupported runtime %q (supported: java, python, nodejs, go)", value)
+		return fmt.Errorf("unsupported runtime %q (supported: java, python, nodejs, go, rust)", value)
 	}
 }
 
@@ -99,6 +100,8 @@ func normalizeSDKAgentRuntime(value string) string {
 		return SDKAgentRuntimeNodeJS
 	case "go", "golang":
 		return SDKAgentRuntimeGo
+	case "rust", "rs":
+		return SDKAgentRuntimeRust
 	default:
 		return strings.ToLower(strings.TrimSpace(value))
 	}
@@ -183,7 +186,7 @@ func applySDKAgentInjection(pod *corev1.Pod, req InjectionParameters) error {
 		Mode:      "config-only",
 	}
 
-	if runtime != SDKAgentRuntimeGo {
+	if runtime != SDKAgentRuntimeGo && runtime != SDKAgentRuntimeRust {
 		image := strings.TrimSpace(pod.Annotations[SDKAgentImageAnnotation])
 		if image == "" {
 			image = defaultSDKAgentImage(runtime, req.agentConfig)
