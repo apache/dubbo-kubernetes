@@ -1,0 +1,13 @@
+{
+  "name": "@apache-dubbo/dubbo-sdk-agent",
+  "version": "0.5.0",
+  "description": "Proxyless Triple xDS and mTLS runtime agent for Node.js injected by dubbod webhook",
+  "license": "Apache-2.0",
+  "main": "preload.js",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
