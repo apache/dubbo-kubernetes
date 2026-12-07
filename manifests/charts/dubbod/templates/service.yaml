@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- $defaults := .Values._internal_default_values_not_set | default dict }}
 apiVersion: v1
 kind: Service
 metadata:

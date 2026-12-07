@@ -101,7 +101,7 @@ type InjectionParameters struct {
 	valuesConfig        ValuesConfig
 	revision            string
 	telemetry           telemetryconfig.EffectiveTracing
-	sdkAgent            SDKAgentConfig
+	agentConfig         SDKAgentConfig
 	injectedAnnotations map[string]string
 }
 
@@ -295,7 +295,7 @@ func (wh *Webhook) injectPod(ar *kube.AdmissionReview, path string) *kube.Admiss
 		valuesConfig:        wh.valuesConfig,
 		injectedAnnotations: wh.Config.InjectedAnnotations,
 		telemetry:           effectiveTelemetry,
-		sdkAgent:            wh.Config.SDKAgent,
+		agentConfig:         wh.Config.Agent,
 		revision:            wh.revision,
 	}
 
@@ -581,10 +581,10 @@ func addApplicationContainerConfig(pod *corev1.Pod, req InjectionParameters) err
 
 func buildTelemetryEnvVars(pod *corev1.Pod, req InjectionParameters) []corev1.EnvVar {
 	var envs []corev1.EnvVar
-	sdkEnabled, _ := sdkAgentRequested(pod.Annotations)
+	sdkEnabled, _ := agentRequested(pod.Annotations)
 	endpoint := tracingOTLPEndpoint(req.telemetry)
 	if endpoint == "" && sdkEnabled && !(req.telemetry.Configured && req.telemetry.Disabled()) {
-		endpoint = strings.TrimSpace(req.sdkAgent.DefaultOTLPEndpoint)
+		endpoint = strings.TrimSpace(req.agentConfig.DefaultOTLPEndpoint)
 	}
 	deployMeta := req.deployMeta
 	if deployMeta.Name == "" {

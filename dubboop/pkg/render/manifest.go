@@ -91,6 +91,26 @@ func MergeInputs(filenames []string, flags []string) (values.Map, error) {
 	path := ConfigBase.GetPathString("")
 	profile := ConfigBase.GetPathString("spec.profile")
 	userValues, _ := ConfigBase.GetPathMap("spec.values")
+	// The installer chooses components itself; profile is a selector, not
+	// a chart override when dubboop has already selected the components.
+	if raw, found := userValues["profile"]; found {
+		value, ok := raw.(string)
+		if !ok {
+			return nil, fmt.Errorf("values.profile must be a string, got %T", raw)
+		}
+		if profile == "" {
+			profile = value
+		}
+		delete(userValues, "profile")
+	}
+	if profile == "" {
+		profile = "default"
+	}
+	spec, ok := ConfigBase.GetPathMap("spec")
+	if !ok {
+		return nil, fmt.Errorf("spec must be a map")
+	}
+	spec["profile"] = profile
 	if userValues != nil {
 		userValues, err = values.MapFromJSON([]byte(userValues.JSON()))
 		if err != nil {
@@ -107,6 +127,9 @@ func MergeInputs(filenames []string, flags []string) (values.Map, error) {
 	}
 	// Merge the user values on top
 	base.MergeFrom(ConfigBase)
+	if chartValues, ok := base.GetPathMap("spec.values"); ok {
+		delete(chartValues, "profile")
+	}
 	base, err = translateDubboOperatorToHelm(base)
 	if err != nil {
 		return nil, err
@@ -176,11 +199,15 @@ func readProfile(path, profile string) (values.Map, error) {
 }
 
 func readBuiltinProfile(path, profile string) (values.Map, error) {
-	fs := manifests.BuiltinDir(path)
-	file, err := fs.Open(fmt.Sprintf("profiles/%v.yaml", profile))
-	if err != nil {
-		return nil, fmt.Errorf("profile %q not found: %v", profile, err)
+	if strings.ContainsAny(profile, `/\`) {
+		return nil, fmt.Errorf("invalid profile name %q", profile)
 	}
+	fs := manifests.BuiltinDir(path)
+	file, err := fs.Open(fmt.Sprintf("profiles/%s.yaml", profile))
+	if err != nil {
+		return nil, fmt.Errorf("profile %q not found: %w", profile, err)
+	}
+	defer file.Close()
 	pb, err := io.ReadAll(file)
 	if err != nil {
 		return nil, err
@@ -290,8 +317,7 @@ func applyComponentValuesToHelmValues(comp component.Component, spec apis.Defaul
 	flattened.MergeFrom(global)
 	delete(chartValues, "global")
 	flattened.MergeFrom(chartValues)
-	specMap, ok := cloned.GetPathMap("spec")
-	if ok {
+	if specMap, ok := cloned.GetPathMap("spec"); ok {
 		specMap["values"] = flattened
 	}
 	return cloned

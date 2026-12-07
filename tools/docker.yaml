@@ -8,7 +8,7 @@ images:
     dockerfile: docker/dockerfile.distroless
     base: true
 
-  # Production images
+  # Dubbod images
   - name: dubbod
     dockerfile: dubbod/discovery/docker/dockerfile.dubbod
     targets:

@@ -13,10 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- $defaults := .Values._internal_default_values_not_set | default dict }}
-{{- $trustDomain := coalesce .Values.trustDomain $defaults.trustDomain "cluster.local" }}
+{{- $trustDomain := coalesce .Values.trustDomain "cluster.local" }}
 {{- $revision := .Values.revision | default "default" }}
-{{- $statusPort := coalesce .Values.statusPort $defaults.statusPort 26020 }}
+{{- $statusPort := coalesce .Values.statusPort 26020 }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

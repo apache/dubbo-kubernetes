@@ -13,40 +13,37 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-_internal_default_values_not_set:
-  revision: ""
+revision: ""
 
-  trustDomain: "cluster.local"
+# Number of dubbod replicas. Two by default: a single replica makes every
+# node drain, upgrade or eviction a full control-plane outage, during which
+# no workload can be injected and no xDS update is served. At >= 2 a
+# PodDisruptionBudget (minAvailable: 1) and topology spread are added
+# automatically. Set to 1 only for local development.
+replicaCount: 2
 
-  # Number of dubbod replicas. Two by default: a single replica makes every
-  # node drain, upgrade or eviction a full control-plane outage, during which
-  # no workload can be injected and no xDS update is served. At >= 2 a
-  # PodDisruptionBudget (minAvailable: 1) and topology spread are added
-  # automatically. Set to 1 only for local development.
+# Root for control-plane docker image paths. The rendered image is
+# <repo>/<image>:<tag>; an unset tag uses Chart.appVersion.
+repo: ""
+
+# Can be a full repo/image:tag
+image: dubbod
+
+tag: ""
+
+gateway:
+  # Image used by managed Gateway deployments. Keep it independently
+  # configurable from dubbod so a gateway can be rolled independently.
+  image: ""
+  # Individual Gateways can override this with the
+  # gateway.dubbo.apache.org/replicas annotation.
   replicaCount: 2
 
-  # Root for control-plane docker image paths. The rendered image is
-  # <repo>/<image>:<tag>; an unset tag uses Chart.appVersion.
-  repo: ""
-  tag: ""
+agent:
+  defaultOtlpEndpoint: ""
+  imagePullPolicy: IfNotPresent
+  # Shared agent image. Empty uses the chart default. The bundled image
+  # currently contains only the Java agent.
+  image: ""
 
-  # Can be a full repo/image:tag
-  image: dubbod
-
-  gateway:
-    # Image used by managed Gateway deployments. Keep it independently
-    # configurable from dubbod so a gateway can be rolled independently.
-    image: ""
-    # Individual Gateways can override this with the
-    # gateway.dubbo.apache.org/replicas annotation.
-    replicaCount: 2
-
-  sdkAgent:
-    imagePullPolicy: IfNotPresent
-    defaultOtlpEndpoint: ""
-    images:
-      java: ""
-      python: ""
-      nodejs: ""
-
-  configValidation: true
+configValidation: true

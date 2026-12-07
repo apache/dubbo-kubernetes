@@ -13,26 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- $injectorValues := deepCopy (omit .Values "_internal_default_values_not_set" "sdkAgent") }}
-{{- $defaults := .Values._internal_default_values_not_set | default dict }}
-{{- $repo := coalesce .Values.repo $defaults.repo "dubml" }}
+{{- $injectorValues := deepCopy (omit .Values "agent") }}
+{{- $repo := coalesce .Values.repo "dubml" }}
 {{- $tag := .Chart.AppVersion }}
 {{- if and (hasKey .Values "tag") (ne (.Values.tag | toString) "") }}
 {{- $tag = .Values.tag }}
-{{- else if and (hasKey $defaults "tag") (ne ($defaults.tag | toString) "") }}
-{{- $tag = $defaults.tag }}
 {{- end }}
-{{- $image := coalesce .Values.image $defaults.image "dubbod" }}
+{{- $image := coalesce .Values.image "dubbod" }}
 {{- if not (contains "/" $image) }}
 {{- $image = printf "%s/%s:%v" $repo $image $tag }}
 {{- end }}
 {{- $_ := set $injectorValues "image" $image }}
-{{- $sdkAgentDefaults := $defaults.sdkAgent | default dict }}
-{{- $sdkAgent := mergeOverwrite (deepCopy $sdkAgentDefaults) (.Values.sdkAgent | default dict) }}
-{{- $sdkAgentImages := $sdkAgent.images | default dict }}
-{{- $javaAgentImg := coalesce (index $sdkAgentImages "java") (printf "%s/dubbo-sdk-agent-java:%v" $repo $tag) }}
-{{- $pythonAgentImg := coalesce (index $sdkAgentImages "python") (printf "%s/dubbo-sdk-agent-python:%v" $repo $tag) }}
-{{- $nodejsAgentImg := coalesce (index $sdkAgentImages "nodejs") (printf "%s/dubbo-sdk-agent-nodejs:%v" $repo $tag) }}
+{{- $agent := .Values.agent | default dict }}
+{{- $agentImage := coalesce $agent.image (printf "%s/dubbo-sdk-agent-java:%v" $repo $tag) }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -45,13 +38,10 @@ data:
   config: |-
     defaultTemplates: [triple-engine]
     policy: enabled
-    sdkAgent:
-      imagePullPolicy: {{ $sdkAgent.imagePullPolicy | default "IfNotPresent" }}
-      defaultOtlpEndpoint: {{ $sdkAgent.defaultOtlpEndpoint | default "" | quote }}
-      images:
-        java: {{ $javaAgentImg | quote }}
-        python: {{ $pythonAgentImg | quote }}
-        nodejs: {{ $nodejsAgentImg | quote }}
+    agent:
+      imagePullPolicy: {{ $agent.imagePullPolicy | default "IfNotPresent" }}
+      defaultOtlpEndpoint: {{ $agent.defaultOtlpEndpoint | default "" | quote }}
+      image: {{ $agentImage | quote }}
     templates:
       triple-engine: |
 {{ .Files.Get "files/triple-engine.yaml" | trim | indent 8 }}

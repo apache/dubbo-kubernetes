@@ -30,7 +30,9 @@ import (
 	typeapi "github.com/dubml/api/type/v1alpha3"
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/protobuf/types/known/wrapperspb"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/yaml"
@@ -252,14 +254,18 @@ func TestKubeGatewayTemplateRendersGatewayResources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	templates, err := inject.ParseTemplates(inject.RawTemplates{"gateway": string(raw)})
+	cfgYAML, err := yaml.Marshal(inject.Config{RawTemplates: inject.RawTemplates{"gateway": string(raw)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := inject.UnmarshalConfig(cfgYAML)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	controller := &DeploymentController{
 		injectConfig: func() inject.Config {
-			return inject.Config{Templates: templates}
+			return cfg
 		},
 	}
 	input := TemplateInput{
@@ -289,86 +295,105 @@ func TestKubeGatewayTemplateRendersGatewayResources(t *testing.T) {
 	if len(rendered) != 6 {
 		t.Fatalf("expected 6 rendered resources, got %d", len(rendered))
 	}
-	for i, doc := range rendered {
-		var obj map[string]any
-		if err := yaml.Unmarshal([]byte(doc), &obj); err != nil {
-			t.Fatalf("rendered resource %d is invalid YAML: %v\n%s", i, err, doc)
+	if strings.Contains(string(raw), "{{") {
+		t.Fatal("the bundled gateway resource base still uses Go template syntax")
+	}
+	var cm corev1.ConfigMap
+	var sa corev1.ServiceAccount
+	var role rbacv1.Role
+	var binding rbacv1.RoleBinding
+	var deployment appsv1.Deployment
+	var service corev1.Service
+	for i, obj := range []any{&cm, &sa, &role, &binding, &deployment, &service} {
+		if err := yaml.UnmarshalStrict([]byte(rendered[i]), obj); err != nil {
+			t.Fatalf("decode gateway resource %d: %v", i, err)
 		}
 	}
-	if strings.Contains(strings.Join(rendered, "\n---\n"), "{{") {
-		t.Fatalf("hardcoded gateway template still contains template delimiters:\n%s", strings.Join(rendered, "\n---\n"))
+	if cm.Namespace != "app" || cm.Name != "public-dubbo-bootstrap" || cm.Data["bootstrap.json"] != input.BootstrapConfig {
+		t.Fatalf("gateway bootstrap ConfigMap mismatch: %+v", cm)
 	}
-	if !strings.Contains(rendered[0], "bootstrap.json") || !strings.Contains(rendered[0], `"xds_address": "https://dubbod.dubbo-system.svc:26012"`) {
-		t.Fatalf("configmap did not render gateway bootstrap:\n%s", rendered[0])
+	if sa.Name != input.ServiceAccount || sa.AutomountServiceAccountToken == nil || !*sa.AutomountServiceAccountToken ||
+		role.Name != "public-dubbo-credentials" || len(role.Rules) != 1 || strings.Join(role.Rules[0].Resources, ",") != "secrets" ||
+		binding.RoleRef.Name != role.Name || len(binding.Subjects) != 1 || binding.Subjects[0].Name != sa.Name || binding.Subjects[0].Namespace != "app" {
+		t.Fatal("gateway ServiceAccount and credential RBAC references do not match")
 	}
-	if !strings.Contains(rendered[1], "automountServiceAccountToken: true") ||
-		!strings.Contains(rendered[2], "resources: [\"secrets\"]") ||
-		!strings.Contains(rendered[3], "kind: RoleBinding") {
-		t.Fatalf("credential Secret RBAC not rendered:\n%s", strings.Join(rendered[1:4], "\n---\n"))
+	pod := deployment.Spec.Template
+	if deployment.Name != "public-dubbo" || deployment.Namespace != "app" || pod.Spec.ServiceAccountName != sa.Name ||
+		pod.Labels["inherent.dubbo.apache.org/inject"] != "true" || pod.Annotations["inject.dubbo.apache.org/templates"] != "triple-engine" ||
+		pod.Annotations["gateway.dubbo.apache.org/bootstrap-hash"] != input.BootstrapConfigHash ||
+		pod.Annotations["prometheus.io/scrape"] != "true" || pod.Annotations["prometheus.io/path"] != "/metrics" ||
+		pod.Annotations["prometheus.io/port"] != "26021" || pod.Spec.Volumes[0].ConfigMap.Name != cm.Name {
+		t.Fatalf("gateway pod settings did not render: %+v", pod)
 	}
-	if !strings.Contains(rendered[4], "image: apache/dubbo-gateway:test") {
-		t.Fatalf("deployment did not render gateway image:\n%s", rendered[4])
+	instance := "app.kubernetes.io/instance"
+	if deployment.Spec.Selector.MatchLabels[instance] != "public-dubbo" ||
+		pod.Labels[instance] != "public-dubbo" || service.Spec.Selector[instance] != "public-dubbo" {
+		t.Fatal("gateway selectors do not match pod instance labels")
 	}
-	if !strings.Contains(rendered[4], "GATEWAY_BOOTSTRAP") {
-		t.Fatalf("deployment did not switch from static config to bootstrap:\n%s", rendered[4])
+	c := pod.Spec.Containers[0]
+	if c.Image != input.GatewayImage || c.Ports[0].ContainerPort != 15080 ||
+		service.Spec.Ports[0].TargetPort.IntValue() != 15080 || service.Spec.Ports[0].Protocol != corev1.ProtocolTCP ||
+		service.Labels["inherent.dubbo.apache.org/inject"] != "false" {
+		t.Fatal("gateway listener or Service did not render")
 	}
-	if !strings.Contains(rendered[4], `inherent.dubbo.apache.org/inject: "true"`) {
-		t.Fatalf("deployment pod template did not enable inherent injection for gateway mTLS certs:\n%s", rendered[4])
+	env := map[string]string{}
+	for _, e := range c.Env {
+		env[e.Name] = e.Value
 	}
-	if !strings.Contains(rendered[4], "inject.dubbo.apache.org/templates: triple-engine") {
-		t.Fatalf("deployment pod template did not request triple-engine injection:\n%s", rendered[4])
-	}
-	if !strings.Contains(rendered[4], `prometheus.io/scrape: "true"`) ||
-		!strings.Contains(rendered[4], "prometheus.io/path: /metrics") ||
-		!strings.Contains(rendered[4], `prometheus.io/port: "26021"`) {
-		t.Fatalf("deployment pod template did not render prometheus scrape annotations:\n%s", rendered[4])
-	}
-	if strings.Contains(rendered[4], "GATEWAY_OTEL_ENDPOINT") {
-		t.Fatalf("deployment rendered OTEL endpoint without annotation:\n%s", rendered[4])
-	}
-	for _, want := range []string{
-		"GATEWAY_NAME",
-		`value: "public"`,
-		"GATEWAY_OTEL_SERVICE_NAME",
-		`value: "gateway.app.public"`,
-		"GATEWAY_OTEL_SAMPLING_PERCENTAGE",
-		`value: "100"`,
-		"GATEWAY_ACCESS_LOG",
-		"GATEWAY_ACCESS_LOG_FORMAT",
-		`value: "text"`,
+	for k, want := range map[string]string{
+		"GATEWAY_BOOTSTRAP": "/etc/gateway/bootstrap.json", "GATEWAY_HTTP_ADDR": "0.0.0.0:15080",
+		"GATEWAY_NAME": "public", "GATEWAY_OTEL_SERVICE_NAME": "gateway.app.public",
+		"GATEWAY_OTEL_SAMPLING_PERCENTAGE": "100", "GATEWAY_ACCESS_LOG": "true", "GATEWAY_ACCESS_LOG_FORMAT": "text",
 	} {
-		if !strings.Contains(rendered[4], want) {
-			t.Fatalf("deployment did not render observability env %q:\n%s", want, rendered[4])
+		if env[k] != want {
+			t.Fatalf("%s = %q, want %q", k, env[k], want)
 		}
 	}
-	if !strings.Contains(rendered[4], "app.kubernetes.io/instance: public-dubbo") {
-		t.Fatalf("deployment did not render stable gateway instance label:\n%s", rendered[4])
-	}
-	if !strings.Contains(rendered[4], "GATEWAY_HTTP_ADDR") ||
-		!strings.Contains(rendered[4], "value: 0.0.0.0:15080") ||
-		!strings.Contains(rendered[4], "containerPort: 15080") {
-		t.Fatalf("deployment did not bind gateway to the managed gateway targetPort:\n%s", rendered[4])
-	}
-	if !strings.Contains(rendered[5], "targetPort: 15080") {
-		t.Fatalf("service did not target the managed gateway listener:\n%s", rendered[5])
-	}
-	if !strings.Contains(rendered[5], `inherent.dubbo.apache.org/inject: "false"`) {
-		t.Fatalf("service did not opt out of inherent targetPort rewriting:\n%s", rendered[5])
-	}
-	if !strings.Contains(rendered[5], "app.kubernetes.io/instance: public-dubbo") {
-		t.Fatalf("service did not render stable gateway instance selector:\n%s", rendered[5])
+	if _, ok := env["GATEWAY_OTEL_ENDPOINT"]; ok {
+		t.Fatal("an unset optional OTLP endpoint should be omitted")
 	}
 
+	// Render a different Gateway from the same configuration, not a second static copy.
+	input.Gateway = &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "other"}}
+	input.DeploymentName, input.ServiceAccount = "edge-dubbo", "edge-identity"
+	input.Replicas, input.ServiceType = 2, corev1.ServiceTypeNodePort
+	input.Ports = []corev1.ServicePort{
+		{Name: "http", Port: 8080, TargetPort: intstr.FromInt(18080), NodePort: 31080},
+		{Name: "extra", Port: 8081, TargetPort: intstr.FromString("http"), NodePort: 31081},
+	}
 	input.OtelEndpoint = "http://tracing.dubbo-system.svc:4317"
+	input.AccessLogFilter = "response.code >= 500"
 	rendered, err = controller.render("gateway", input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(rendered[4], "GATEWAY_OTEL_ENDPOINT") ||
-		!strings.Contains(rendered[4], `value: "http://tracing.dubbo-system.svc:4317"`) {
-		t.Fatalf("deployment did not render gateway OTEL endpoint:\n%s", rendered[4])
+	if len(rendered) != 7 {
+		t.Fatalf("expected a PDB at two replicas, got %d resources", len(rendered))
 	}
-
+	var second appsv1.Deployment
+	var secondService corev1.Service
+	if err := yaml.UnmarshalStrict([]byte(rendered[4]), &second); err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.UnmarshalStrict([]byte(rendered[5]), &secondService); err != nil {
+		t.Fatal(err)
+	}
+	if second.Namespace != "other" || second.Name != "edge-dubbo" || secondService.Name != second.Name ||
+		second.Spec.Template.Spec.ServiceAccountName != "edge-identity" || *second.Spec.Replicas != 2 ||
+		second.Spec.Template.Spec.TopologySpreadConstraints[0].LabelSelector.MatchLabels[instance] != second.Name ||
+		secondService.Spec.Type != corev1.ServiceTypeNodePort || len(secondService.Spec.Ports) != 2 ||
+		secondService.Spec.Ports[0].Port != 8080 || secondService.Spec.Ports[0].TargetPort.IntValue() != 18080 ||
+		secondService.Spec.Ports[0].NodePort != 31080 || secondService.Spec.Ports[1].TargetPort.StrVal != "http" {
+		t.Fatalf("unexpected second gateway: %+v / %+v", second.Spec, secondService.Spec)
+	}
+	env = map[string]string{}
+	for _, e := range second.Spec.Template.Spec.Containers[0].Env {
+		env[e.Name] = e.Value
+	}
+	if env["GATEWAY_NAME"] != "edge" || env["GATEWAY_OTEL_ENDPOINT"] != input.OtelEndpoint ||
+		env["GATEWAY_ACCESS_LOG_FILTER"] != input.AccessLogFilter {
+		t.Fatalf("gateway env not updated: %v", env)
+	}
 }
 
 // TestKubeGatewayTemplateRendersHighAvailabilityResources covers the path a
@@ -381,13 +406,17 @@ func TestKubeGatewayTemplateRendersHighAvailabilityResources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	templates, err := inject.ParseTemplates(inject.RawTemplates{"gateway": string(raw)})
+	cfgYAML, err := yaml.Marshal(inject.Config{RawTemplates: inject.RawTemplates{"gateway": string(raw)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := inject.UnmarshalConfig(cfgYAML)
 	if err != nil {
 		t.Fatal(err)
 	}
 	controller := &DeploymentController{
 		injectConfig: func() inject.Config {
-			return inject.Config{Templates: templates}
+			return cfg
 		},
 	}
 	input := TemplateInput{
@@ -495,5 +524,17 @@ func TestResolveGatewayObservabilityTelemetryHierarchy(t *testing.T) {
 	})
 	if cfg := resolveGatewayObservability(gw, "dubbo-system", resources); cfg.OtelEndpoint != "" {
 		t.Fatalf("otel endpoint = %q, want empty when workload disables reporting", cfg.OtelEndpoint)
+	}
+}
+
+func TestGatewayRenderKeepsLegacyTemplate(t *testing.T) {
+	cfg, err := inject.UnmarshalConfig([]byte("templates:\n  gateway: |\n    kind: Service\n    metadata:\n      name: {{ .DeploymentName }}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller := &DeploymentController{injectConfig: func() inject.Config { return cfg }}
+	out, err := controller.render("gateway", TemplateInput{DeploymentName: "legacy-dubbo"})
+	if err != nil || len(out) != 1 || !strings.Contains(out[0], "name: legacy-dubbo") {
+		t.Fatalf("legacy gateway template did not render: %v, %v", out, err)
 	}
 }

@@ -17,4 +17,3 @@
 {{- range $path, $_ := .Files.Glob  "files/crd-all.gen.yaml" }}
 {{- $file.Get $path }}
 {{- end -}}
-

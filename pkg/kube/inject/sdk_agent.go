@@ -47,17 +47,15 @@ const (
 	SDKAgentNodePreloadPath = SDKAgentMountPath + "/preload.js"
 	SDKAgentPythonSitePath  = SDKAgentMountPath + "/python"
 
-	DefaultSDKAgentJavaImage   = "dubml/dubbo-sdk-agent-java:latest"
-	DefaultSDKAgentPythonImage = "dubml/dubbo-sdk-agent-python:latest"
-	DefaultSDKAgentNodeJSImage = "dubml/dubbo-sdk-agent-nodejs:latest"
+	DefaultSDKAgentJavaImage = "dubml/dubbo-sdk-agent-java:latest"
 
 	CNIRedirectionAnnotation = "cni.dubbo.apache.org/redirection"
 )
 
 type SDKAgentConfig struct {
-	Images              map[string]string `json:"images,omitempty"`
-	ImagePullPolicy     string            `json:"imagePullPolicy,omitempty"`
-	DefaultOTLPEndpoint string            `json:"defaultOtlpEndpoint,omitempty"`
+	Image               string `json:"image,omitempty"`
+	ImagePullPolicy     string `json:"imagePullPolicy,omitempty"`
+	DefaultOTLPEndpoint string `json:"defaultOtlpEndpoint,omitempty"`
 }
 
 type SDKAgentInjectionStatus struct {
@@ -106,7 +104,7 @@ func normalizeSDKAgentRuntime(value string) string {
 	}
 }
 
-func sdkAgentRequested(annotations map[string]string) (bool, string) {
+func agentRequested(annotations map[string]string) (bool, string) {
 	if len(annotations) == 0 {
 		return false, ""
 	}
@@ -128,21 +126,14 @@ func sdkAgentRequested(annotations map[string]string) (bool, string) {
 }
 
 func defaultSDKAgentImage(runtime string, cfg SDKAgentConfig) string {
-	if cfg.Images != nil {
-		if img := strings.TrimSpace(cfg.Images[runtime]); img != "" {
-			return img
-		}
-	}
-	switch runtime {
-	case SDKAgentRuntimeJava:
-		return DefaultSDKAgentJavaImage
-	case SDKAgentRuntimePython:
-		return DefaultSDKAgentPythonImage
-	case SDKAgentRuntimeNodeJS:
-		return DefaultSDKAgentNodeJSImage
-	default:
+	// Expand this check only when the shared image includes another runtime.
+	if runtime != SDKAgentRuntimeJava {
 		return ""
 	}
+	if img := strings.TrimSpace(cfg.Image); img != "" {
+		return img
+	}
+	return DefaultSDKAgentJavaImage
 }
 
 func resolveSDKAgentTargetContainer(pod *corev1.Pod, annotations map[string]string) (*corev1.Container, error) {
@@ -162,7 +153,7 @@ func resolveSDKAgentTargetContainer(pod *corev1.Pod, annotations map[string]stri
 }
 
 func applySDKAgentInjection(pod *corev1.Pod, req InjectionParameters) error {
-	enabled, runtime := sdkAgentRequested(pod.Annotations)
+	enabled, runtime := agentRequested(pod.Annotations)
 	if !enabled {
 		return nil
 	}
@@ -195,14 +186,14 @@ func applySDKAgentInjection(pod *corev1.Pod, req InjectionParameters) error {
 	if runtime != SDKAgentRuntimeGo {
 		image := strings.TrimSpace(pod.Annotations[SDKAgentImageAnnotation])
 		if image == "" {
-			image = defaultSDKAgentImage(runtime, req.sdkAgent)
+			image = defaultSDKAgentImage(runtime, req.agentConfig)
 		}
 		if image == "" {
 			return fmt.Errorf("no dubbo-sdk-agent image configured for runtime %q", runtime)
 		}
 
 		ensureEmptyDirVolume(pod, SDKAgentVolumeName)
-		ensureSDKAgentInitContainer(pod, runtime, image, req.sdkAgent.ImagePullPolicy)
+		ensureSDKAgentInitContainer(pod, runtime, image, req.agentConfig.ImagePullPolicy)
 		ensureVolumeMount(target, corev1.VolumeMount{
 			Name:      SDKAgentVolumeName,
 			MountPath: SDKAgentMountPath,
@@ -265,7 +256,7 @@ func ensureSDKAgentInitContainer(pod *corev1.Pod, runtime, image, pullPolicy str
 			return
 		}
 	}
-	cmd := sdkAgentCopyCommand(runtime)
+	cmd := agentCopyCommand(runtime)
 	initC := corev1.Container{
 		Name:    SDKAgentInitContainerName,
 		Image:   image,
@@ -281,7 +272,7 @@ func ensureSDKAgentInitContainer(pod *corev1.Pod, runtime, image, pullPolicy str
 	pod.Spec.InitContainers = append(pod.Spec.InitContainers, initC)
 }
 
-func sdkAgentCopyCommand(runtime string) []string {
+func agentCopyCommand(runtime string) []string {
 	switch runtime {
 	case SDKAgentRuntimeJava:
 		return []string{"cp", "/agent/" + SDKAgentJavaJarName, SDKAgentJavaJarPath}

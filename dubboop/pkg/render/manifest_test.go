@@ -254,10 +254,6 @@ func TestGenerateManifestRejectsRemovedInstallSurface(t *testing.T) {
 			set:  "values.nacos.enabled=true",
 		},
 		{
-			name: "removed values profile",
-			set:  "values.profile=demo",
-		},
-		{
 			name: "removed base value",
 			set:  "values.base.enableDubboConfigCRD=false",
 		},
@@ -374,4 +370,40 @@ func hasContainerPort(ports []interface{}, name string, number int64) bool {
 		}
 	}
 	return false
+}
+
+func TestGenerateManifestSupportsDefaultAndEmptyProfiles(t *testing.T) {
+	tests := []struct {
+		name        string
+		flags       []string
+		wantProfile string
+		wantDubbod  bool
+	}{
+		{name: "default", flags: []string{"profile=default"}, wantProfile: "default", wantDubbod: true},
+		{name: "empty", flags: []string{"profile=empty"}, wantProfile: "empty"},
+		{name: "values selector", flags: []string{"values.profile=empty"}, wantProfile: "empty"},
+		{name: "explicit component override", flags: []string{"profile=empty", "components.dubbod.enabled=true"}, wantProfile: "empty", wantDubbod: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rendered, merged, err := GenerateManifest(nil, tt.flags, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := merged.GetPathString("spec.profile"); got != tt.wantProfile {
+				t.Fatalf("profile = %q, want %q", got, tt.wantProfile)
+			}
+			if got := hasManifest(rendered, "Deployment", "dubbod"); got != tt.wantDubbod {
+				t.Fatalf("rendered dubbod = %t, want %t", got, tt.wantDubbod)
+			}
+			if !tt.wantDubbod && len(rendered) != 0 {
+				t.Fatalf("empty profile rendered %d component sets", len(rendered))
+			}
+		})
+	}
+	for _, flag := range []string{"profile=demo", "values.profile=demo"} {
+		if _, _, err := GenerateManifest(nil, []string{flag}, nil, nil); err == nil || !strings.Contains(err.Error(), "not found") {
+			t.Errorf("%s: expected missing profile error, got %v", flag, err)
+		}
+	}
 }
