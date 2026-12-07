@@ -37,6 +37,10 @@ docker-dubbod: ## Build a local Linux dubbod image (REPO=/TAG=; BUILD_ALL=false 
 	$(MAKE) $(addprefix build-,$(if $(filter true,$(BUILD_ALL)),$(BINARIES),dubbod)) GOOS=linux BIN_DIR=$(DOCKER_DIR)/$(GOARCH)
 	docker build --platform linux/$(GOARCH) $(if $(DUBBOD_BASE_IMAGE),--build-arg BASE_IMAGE=$(DUBBOD_BASE_IMAGE)) -f dubbod/discovery/docker/dockerfile.dubbod -t $(IMAGE) $(DOCKER_DIR)
 
+.PHONY: test-dubbosdk-golang
+test-dubbosdk-golang: ## Run unit tests for Golang dubbosdk.
+	go test ./dubbosdk/golang/...
+
 .PHONY: clone-examples
 clone-examples: ## Copy examples/ next to the binaries for release packaging.
 	mkdir -p $(BIN_DIR)
