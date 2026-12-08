@@ -188,6 +188,7 @@ func applySDKAgentInjection(pod *corev1.Pod, req InjectionParameters) error {
 		Mode:      "config-only",
 	}
 
+	if runtime != SDKAgentRuntimeGo && runtime != SDKAgentRuntimeRust {
 	if !isStaticSDKAgentRuntime(runtime) {
 		image := strings.TrimSpace(pod.Annotations[SDKAgentImageAnnotation])
 		if image == "" {
