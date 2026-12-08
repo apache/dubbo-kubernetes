@@ -18,7 +18,6 @@ package org.apache.dubbo.sdk.agent;
 
 import org.apache.dubbo.sdk.agent.instrument.DubboSdkRuntimeBridge;
 import org.apache.dubbo.sdk.agent.instrument.TripleInstrumentationTransformer;
-import org.apache.dubbo.sdk.agent.telemetry.SpanContext;
 import org.apache.dubbo.sdk.agent.xds.XdsSnapshot;
 import org.junit.jupiter.api.Test;
 
@@ -34,7 +33,7 @@ class DubboSdkAgentTest {
         DubboSdkAgent agent = DubboSdkAgent.startFailOpen(
                 "xdsAddress=dubbod.dubbo-system.svc:26012",
                 null,
-                Map.of("POD_NAMESPACE", "demo", "OTEL_SERVICE_NAME", "demo-app.demo"),
+                Map.of("POD_NAMESPACE", "demo"),
                 false);
         assertNotNull(agent);
         try {
@@ -48,11 +47,6 @@ class DubboSdkAgentTest {
             var ep = DubboSdkRuntimeBridge.resolveEndpoint("demo.svc", "/Hello/Say");
             assertTrue(ep.isPresent());
             assertEquals("10.1.0.5:50051", ep.get().address());
-
-            SpanContext ctx = DubboSdkRuntimeBridge.beginTripleCall(null);
-            DubboSdkRuntimeBridge.finishTripleCall(ctx, "Hello", "Say", 1000L, 2000L, false, Map.of());
-            assertTrue(agent.getTelemetryReporter().renderPrometheusMetrics()
-                    .contains("dubbo_sdk_agent_rpc_requests_total{method=\"Hello/Say\"} 1"));
 
             TripleInstrumentationTransformer transformer = agent.getTransformer();
             assertNull(transformer.transform(null, "org/apache/dubbo/rpc/protocol/tri/TripleProtocol", null, null, new byte[0]));

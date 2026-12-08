@@ -20,7 +20,6 @@ import org.apache.dubbo.sdk.agent.config.BootstrapConfig;
 import org.apache.dubbo.sdk.agent.instrument.DubboSdkRuntimeBridge;
 import org.apache.dubbo.sdk.agent.instrument.TripleInstrumentationTransformer;
 import org.apache.dubbo.sdk.agent.security.CertificateManager;
-import org.apache.dubbo.sdk.agent.telemetry.OtelTelemetryReporter;
 import org.apache.dubbo.sdk.agent.xds.TripleXdsClient;
 
 import java.io.Closeable;
@@ -41,19 +40,16 @@ public final class DubboSdkAgent implements Closeable {
     private final BootstrapConfig config;
     private final CertificateManager certificateManager;
     private final TripleXdsClient xdsClient;
-    private final OtelTelemetryReporter telemetryReporter;
     private final TripleInstrumentationTransformer transformer;
 
     private DubboSdkAgent(
             BootstrapConfig config,
             CertificateManager certificateManager,
             TripleXdsClient xdsClient,
-            OtelTelemetryReporter telemetryReporter,
             TripleInstrumentationTransformer transformer) {
         this.config = config;
         this.certificateManager = certificateManager;
         this.xdsClient = xdsClient;
-        this.telemetryReporter = telemetryReporter;
         this.transformer = transformer;
     }
 
@@ -74,23 +70,21 @@ public final class DubboSdkAgent implements Closeable {
             BootstrapConfig config = BootstrapConfig.load(env, agentArgs);
             CertificateManager certManager = loadCertManagerIfPresent(config);
             TripleXdsClient xdsClient = new TripleXdsClient(config, certManager);
-            OtelTelemetryReporter telemetry = new OtelTelemetryReporter(config);
             TripleInstrumentationTransformer transformer = new TripleInstrumentationTransformer();
 
             if (inst != null) {
                 inst.addTransformer(transformer, true);
             }
-            DubboSdkRuntimeBridge.install(xdsClient, certManager, telemetry);
+            DubboSdkRuntimeBridge.install(xdsClient, certManager);
 
             if (startBackgroundLoops) {
                 if (certManager != null) {
                     certManager.startAutoReload(60);
                 }
                 xdsClient.start(15);
-                telemetry.start(5);
             }
 
-            DubboSdkAgent agent = new DubboSdkAgent(config, certManager, xdsClient, telemetry, transformer);
+            DubboSdkAgent agent = new DubboSdkAgent(config, certManager, xdsClient, transformer);
             DubboSdkAgent prev = INSTANCE.getAndSet(agent);
             if (prev != null) {
                 prev.close();
@@ -127,13 +121,11 @@ public final class DubboSdkAgent implements Closeable {
     public BootstrapConfig getConfig() { return config; }
     public CertificateManager getCertificateManager() { return certificateManager; }
     public TripleXdsClient getXdsClient() { return xdsClient; }
-    public OtelTelemetryReporter getTelemetryReporter() { return telemetryReporter; }
     public TripleInstrumentationTransformer getTransformer() { return transformer; }
 
     @Override
     public void close() {
         DubboSdkRuntimeBridge.reset();
-        telemetryReporter.close();
         xdsClient.close();
         if (certificateManager != null) {
             certificateManager.close();
