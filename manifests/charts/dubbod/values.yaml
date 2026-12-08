@@ -40,10 +40,8 @@ gateway:
   replicaCount: 2
 
 agent:
-  defaultOtlpEndpoint: ""
   imagePullPolicy: IfNotPresent
-  # Shared agent image. Empty uses the chart default. The bundled image
-  # currently contains only the Java agent.
+  # Unified agent image bundling java, nodejs, and python runtimes.
   image: ""
 
 configValidation: true

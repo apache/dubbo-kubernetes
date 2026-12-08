@@ -20,7 +20,6 @@ import (
 	"strings"
 	"testing"
 
-	telemetryconfig "github.com/apache/dubbo-kubernetes/pkg/config/telemetry"
 	meshv1alpha1 "github.com/dubml/api/mesh/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,7 +32,7 @@ func testSDKAgentTemplates(t *testing.T) Templates {
 		InherentTripleTemplateName: `
 metadata:
   annotations:
-    cni.dubbo.apache.org/redirection: enabled
+    dubbo.apache.org/rev: default
 spec:
   volumes:
     - name: dubbo-xds
@@ -111,9 +110,8 @@ func TestSDKAgentInjectJavaRuntime(t *testing.T) {
 			},
 		},
 		agentConfig: SDKAgentConfig{
-			Image:               "registry.example.com/dubbo-sdk-agent-java:0.5.0",
-			ImagePullPolicy:     "Always",
-			DefaultOTLPEndpoint: "http://opentelemetry-collector.dubbo-system.svc:4317",
+			Image:           "registry.example.com/dubbo-sdk-agent:0.5.0",
+			ImagePullPolicy: "Always",
 		},
 	})
 
@@ -127,14 +125,14 @@ func TestSDKAgentInjectJavaRuntime(t *testing.T) {
 	if initC.Name != SDKAgentInitContainerName {
 		t.Fatalf("initContainer name = %q, want %q", initC.Name, SDKAgentInitContainerName)
 	}
-	if initC.Image != "registry.example.com/dubbo-sdk-agent-java:0.5.0" {
+	if initC.Image != "registry.example.com/dubbo-sdk-agent:0.5.0" {
 		t.Fatalf("initContainer image = %q", initC.Image)
 	}
 	if initC.ImagePullPolicy != corev1.PullAlways {
 		t.Fatalf("initContainer pullPolicy = %q, want Always", initC.ImagePullPolicy)
 	}
-	if !hasMount(initC.VolumeMounts, SDKAgentVolumeName, SDKAgentMountPath, false) {
-		t.Fatalf("initContainer missing writable mount for %s", SDKAgentVolumeName)
+	if len(initC.Command) != 4 || initC.Command[2] != "/agent/java/." {
+		t.Fatalf("unexpected initContainer command: %v", initC.Command)
 	}
 
 	app := patched.Spec.Containers[0]
@@ -152,15 +150,10 @@ func TestSDKAgentInjectJavaRuntime(t *testing.T) {
 		{"DUBBO_CA_ROOT_CERT", "/etc/dubbo/proxy/root-cert.pem"},
 		{"DUBBO_CERT_CHAIN", "/etc/dubbo/proxy/cert-chain.pem"},
 		{"DUBBO_PRIVATE_KEY", "/etc/dubbo/proxy/key.pem"},
-		{"OTEL_EXPORTER_OTLP_ENDPOINT", "http://opentelemetry-collector.dubbo-system.svc:4317"},
-		{"OTEL_SERVICE_NAME", "order-svc.shop"},
 	} {
 		if !hasEnv(app.Env, want.k, want.v) {
 			t.Fatalf("expected env %s=%q", want.k, want.v)
 		}
-	}
-	if got := patched.Annotations[CNIRedirectionAnnotation]; got != "disabled" {
-		t.Fatalf("cni redirection = %q, want disabled for pure proxyless sdk-agent pod", got)
 	}
 
 	var status SDKAgentInjectionStatus
@@ -172,7 +165,7 @@ func TestSDKAgentInjectJavaRuntime(t *testing.T) {
 	}
 }
 
-func TestSDKAgentInjectNodeAndPythonRuntimes(t *testing.T) {
+func TestSDKAgentInjectNodeAndPythonWithUnifiedImage(t *testing.T) {
 	templates := testSDKAgentTemplates(t)
 	cases := []struct {
 		name        string
@@ -180,7 +173,7 @@ func TestSDKAgentInjectNodeAndPythonRuntimes(t *testing.T) {
 		existingEnv corev1.EnvVar
 		wantEnvName string
 		wantEnvVal  string
-		wantImage   string
+		wantCopySrc string
 	}{
 		{
 			name:        "nodejs",
@@ -188,15 +181,15 @@ func TestSDKAgentInjectNodeAndPythonRuntimes(t *testing.T) {
 			existingEnv: corev1.EnvVar{Name: "NODE_OPTIONS", Value: "--max-old-space-size=1024"},
 			wantEnvName: "NODE_OPTIONS",
 			wantEnvVal:  "--require /var/run/dubbo/sdk-agent/preload.js --max-old-space-size=1024",
-			wantImage:   "registry.example.com/custom-node-agent:test",
+			wantCopySrc: "/agent/nodejs/.",
 		},
 		{
 			name:        "python",
 			runtime:     "python",
 			existingEnv: corev1.EnvVar{Name: "PYTHONPATH", Value: "/app/lib"},
 			wantEnvName: "PYTHONPATH",
-			wantEnvVal:  "/var/run/dubbo/sdk-agent/python:/app/lib",
-			wantImage:   "registry.example.com/custom-python-agent:test",
+			wantEnvVal:  "/var/run/dubbo/sdk-agent:/app/lib",
+			wantCopySrc: "/agent/python/.",
 		},
 	}
 
@@ -208,7 +201,6 @@ func TestSDKAgentInjectNodeAndPythonRuntimes(t *testing.T) {
 					Namespace: "default",
 					Annotations: map[string]string{
 						SDKAgentRuntimeAnnotation: tc.runtime,
-						SDKAgentImageAnnotation:   tc.wantImage,
 					},
 				},
 				Spec: corev1.PodSpec{
@@ -224,12 +216,12 @@ func TestSDKAgentInjectNodeAndPythonRuntimes(t *testing.T) {
 				requestUID:      types.UID("req-" + tc.name),
 				templates:       templates,
 				defaultTemplate: []string{InherentTripleTemplateName},
-				agentConfig: SDKAgentConfig{
-					Image: "registry.example.com/shared-agent:test",
-				},
 			})
-			if len(patched.Spec.InitContainers) != 1 || patched.Spec.InitContainers[0].Image != tc.wantImage {
+			if len(patched.Spec.InitContainers) != 1 || patched.Spec.InitContainers[0].Image != DefaultSDKAgentImage {
 				t.Fatalf("unexpected initContainers: %+v", patched.Spec.InitContainers)
+			}
+			if got := patched.Spec.InitContainers[0].Command[2]; got != tc.wantCopySrc {
+				t.Fatalf("copy src = %q, want %q", got, tc.wantCopySrc)
 			}
 			if !hasEnv(patched.Spec.Containers[0].Env, tc.wantEnvName, tc.wantEnvVal) {
 				t.Fatalf("expected %s=%q, got %+v", tc.wantEnvName, tc.wantEnvVal, patched.Spec.Containers[0].Env)
@@ -238,64 +230,50 @@ func TestSDKAgentInjectNodeAndPythonRuntimes(t *testing.T) {
 	}
 }
 
-func TestSDKAgentInjectGoConfigOnlyAndTelemetry(t *testing.T) {
+func TestSDKAgentInjectStaticRuntimesGoAndRust(t *testing.T) {
 	templates := testSDKAgentTemplates(t)
-	enableMetrics := true
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "go-svc-1",
-			Namespace: "default",
-			Annotations: map[string]string{
-				SDKAgentRuntimeAnnotation: "go",
-				CNIRedirectionAnnotation:  "enabled",
-			},
-		},
-		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{
-				Name:  "app",
-				Image: "example/go-svc:v1",
-			}},
-		},
-	}
-
-	patched := injectAndDecodePod(t, InjectionParameters{
-		pod:             pod,
-		requestUID:      types.UID("req-go-1"),
-		deployMeta:      types.NamespacedName{Name: "go-svc", Namespace: "default"},
-		templates:       templates,
-		defaultTemplate: []string{InherentTripleTemplateName},
-		telemetry: telemetryconfig.EffectiveTracing{
-			Configured:        true,
-			Providers:         []string{telemetryconfig.LocalTraceProvider},
-			MetricsConfigured: true,
-			EnableMetrics:     &enableMetrics,
-			MetricProviders:   []string{telemetryconfig.PrometheusProvider},
-			Logging: []telemetryconfig.LoggingRule{{
-				Providers: []string{telemetryconfig.OTELLogProvider},
-			}},
-		},
-	})
-
-	if len(patched.Spec.InitContainers) != 0 {
-		t.Fatalf("go runtime should not inject initContainer, got %d", len(patched.Spec.InitContainers))
-	}
-	if len(patched.Spec.Volumes) != 1 {
-		t.Fatalf("go runtime should only keep dubbo-xds volume, got %d", len(patched.Spec.Volumes))
-	}
-	// Explicit user CNI redirection annotation must be preserved.
-	if got := patched.Annotations[CNIRedirectionAnnotation]; got != "enabled" {
-		t.Fatalf("explicit cni redirection overwritten: got %q, want enabled", got)
-	}
-	app := patched.Spec.Containers[0]
-	for _, want := range []struct{ k, v string }{
-		{"DUBBO_SDK_AGENT_RUNTIME", "go"},
-		{"OTEL_METRICS_EXPORTER", "prometheus"},
-		{"OTEL_LOGS_EXPORTER", "otlp"},
-		{"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://opentelemetry-collector.dubbo-system.svc:4317"},
+	for _, tc := range []struct {
+		annotation string
+		want       string
+	}{
+		{annotation: "go", want: SDKAgentRuntimeGo},
+		{annotation: "rust", want: SDKAgentRuntimeRust},
 	} {
-		if !hasEnv(app.Env, want.k, want.v) {
-			t.Fatalf("expected env %s=%q", want.k, want.v)
-		}
+		t.Run(tc.want, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      tc.want + "-svc-1",
+					Namespace: "default",
+					Annotations: map[string]string{
+						SDKAgentRuntimeAnnotation: tc.annotation,
+					},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  "app",
+						Image: "example/" + tc.want + "-svc:v1",
+					}},
+				},
+			}
+
+			patched := injectAndDecodePod(t, InjectionParameters{
+				pod:             pod,
+				requestUID:      types.UID("req-" + tc.want),
+				templates:       templates,
+				defaultTemplate: []string{InherentTripleTemplateName},
+			})
+
+			if len(patched.Spec.InitContainers) != 0 {
+				t.Fatalf("%s runtime should not inject initContainer, got %d", tc.want, len(patched.Spec.InitContainers))
+			}
+			if len(patched.Spec.Volumes) != 1 {
+				t.Fatalf("%s runtime should only keep dubbo-xds volume, got %d", tc.want, len(patched.Spec.Volumes))
+			}
+			app := patched.Spec.Containers[0]
+			if !hasEnv(app.Env, "DUBBO_SDK_AGENT_RUNTIME", tc.want) {
+				t.Fatalf("expected DUBBO_SDK_AGENT_RUNTIME=%q", tc.want)
+			}
+		})
 	}
 }
 
@@ -352,31 +330,24 @@ func TestSDKAgentInjectValidationAndOptOut(t *testing.T) {
 	}
 }
 
-func TestUnmarshalConfigWithAgent(t *testing.T) {
-	cfg, err := UnmarshalConfig([]byte(`
+func TestUnmarshalConfigWithUnifiedAgent(t *testing.T) {
+	raw := []byte(`
+defaultTemplates: [triple-engine]
+policy: enabled
 agent:
-  imagePullPolicy: Never
-  image: repo/new:1
-`))
+  image: dubml/dubbo-sdk-agent:0.5.0
+  imagePullPolicy: Always
+templates:
+  triple-engine: |
+    metadata:
+      annotations:
+        dubbo.apache.org/rev: default
+`)
+	cfg, err := UnmarshalConfig(raw)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("UnmarshalConfig() failed: %v", err)
 	}
-	if cfg.Agent.ImagePullPolicy != "Never" || cfg.Agent.Image != "repo/new:1" {
+	if cfg.Agent.Image != "dubml/dubbo-sdk-agent:0.5.0" || cfg.Agent.ImagePullPolicy != "Always" {
 		t.Fatalf("unexpected agent config: %+v", cfg.Agent)
-	}
-}
-
-func TestSDKAgentSharedImageRequiresBundledRuntime(t *testing.T) {
-	cfg, err := UnmarshalConfig([]byte("agent:\n  image: registry.example.com/shared-agent:test\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := defaultSDKAgentImage(SDKAgentRuntimeJava, cfg.Agent); got != cfg.Agent.Image || got == "" {
-		t.Fatalf("Java should use the shared image, got %q", got)
-	}
-	for _, runtime := range []string{SDKAgentRuntimePython, SDKAgentRuntimeNodeJS, SDKAgentRuntimeGo} {
-		if got := defaultSDKAgentImage(runtime, cfg.Agent); got != "" {
-			t.Fatalf("%s must not automatically use the Java-only shared image, got %q", runtime, got)
-		}
 	}
 }

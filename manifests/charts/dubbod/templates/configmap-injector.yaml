@@ -25,7 +25,7 @@
 {{- end }}
 {{- $_ := set $injectorValues "image" $image }}
 {{- $agent := .Values.agent | default dict }}
-{{- $agentImage := coalesce $agent.image (printf "%s/dubbo-sdk-agent-java:%v" $repo $tag) }}
+{{- $agentImage := coalesce $agent.image (printf "%s/dubbo-sdk-agent:%v" $repo $tag) }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -40,7 +40,6 @@ data:
     policy: enabled
     agent:
       imagePullPolicy: {{ $agent.imagePullPolicy | default "IfNotPresent" }}
-      defaultOtlpEndpoint: {{ $agent.defaultOtlpEndpoint | default "" | quote }}
       image: {{ $agentImage | quote }}
     templates:
       triple-engine: |

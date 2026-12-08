@@ -40,6 +40,12 @@ docker-dubbod: ## Build a local Linux dubbod image (REPO=/TAG=; BUILD_ALL=false 
 .PHONY: test-dubbosdk-rust
 test-dubbosdk-rust: ## Run unit tests for Rust dubbosdk.
 	cargo test --manifest-path dubbosdk/rust/Cargo.toml
+.PHONY: test-dubbosdk-nodejs
+test-dubbosdk-nodejs: ## Run unit tests for Node.js dubbosdk.
+	node --test dubbosdk/nodejs/test/*.test.js
+.PHONY: test-dubbosdk-golang
+test-dubbosdk-golang: ## Run unit tests for Golang dubbosdk.
+	go test ./dubbosdk/golang/...
 
 .PHONY: clone-examples
 clone-examples: ## Copy examples/ next to the binaries for release packaging.
