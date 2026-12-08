@@ -581,18 +581,13 @@ func addApplicationContainerConfig(pod *corev1.Pod, req InjectionParameters) err
 
 func buildTelemetryEnvVars(pod *corev1.Pod, req InjectionParameters) []corev1.EnvVar {
 	var envs []corev1.EnvVar
-	sdkEnabled, _ := agentRequested(pod.Annotations)
-	endpoint := tracingOTLPEndpoint(req.telemetry)
-	if endpoint == "" && sdkEnabled && !(req.telemetry.Configured && req.telemetry.Disabled()) {
-		endpoint = strings.TrimSpace(req.agentConfig.DefaultOTLPEndpoint)
-	}
-	deployMeta := req.deployMeta
-	if deployMeta.Name == "" {
-		deployMeta, _ = kube.GetDeployMetaFromPod(pod)
-	}
 	if req.telemetry.Configured && req.telemetry.Disabled() {
 		envs = append(envs, corev1.EnvVar{Name: "OTEL_TRACES_EXPORTER", Value: "none"})
-	} else if endpoint != "" {
+	} else if endpoint := tracingOTLPEndpoint(req.telemetry); endpoint != "" {
+		deployMeta := req.deployMeta
+		if deployMeta.Name == "" {
+			deployMeta, _ = kube.GetDeployMetaFromPod(pod)
+		}
 		envs = append(envs,
 			corev1.EnvVar{Name: "OTEL_TRACES_EXPORTER", Value: "otlp"},
 			corev1.EnvVar{Name: "OTEL_EXPORTER_OTLP_PROTOCOL", Value: "grpc"},
@@ -608,31 +603,6 @@ func buildTelemetryEnvVars(pod *corev1.Pod, req InjectionParameters) []corev1.En
 			corev1.EnvVar{Name: "OTEL_TRACES_SAMPLER", Value: "parentbased_traceidratio"},
 			corev1.EnvVar{Name: "OTEL_TRACES_SAMPLER_ARG", Value: req.telemetry.SamplingRatioString()},
 		)
-	}
-	if req.telemetry.MetricsConfigured {
-		if req.telemetry.MetricsEnabled() {
-			provider := req.telemetry.MetricsProvider()
-			if provider == "" || strings.EqualFold(provider, telemetryconfig.PrometheusProvider) {
-				envs = append(envs, corev1.EnvVar{Name: "OTEL_METRICS_EXPORTER", Value: "prometheus"})
-			} else {
-				envs = append(envs, corev1.EnvVar{Name: "OTEL_METRICS_EXPORTER", Value: "otlp"})
-			}
-		} else {
-			envs = append(envs, corev1.EnvVar{Name: "OTEL_METRICS_EXPORTER", Value: "none"})
-		}
-	}
-	if len(req.telemetry.Logging) > 0 {
-		logging := req.telemetry.Logging[0]
-		if logging.Disabled {
-			envs = append(envs, corev1.EnvVar{Name: "OTEL_LOGS_EXPORTER", Value: "none"})
-		} else if len(logging.Providers) > 0 {
-			if logEP := telemetryconfig.ProviderEndpoint(logging.Providers[0], constants.DubboSystemNamespace); logEP != "" {
-				envs = append(envs,
-					corev1.EnvVar{Name: "OTEL_LOGS_EXPORTER", Value: "otlp"},
-					corev1.EnvVar{Name: "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", Value: logEP},
-				)
-			}
-		}
 	}
 	if attrs := req.telemetry.ResourceAttributes(); attrs != "" {
 		envs = append(envs, corev1.EnvVar{Name: "OTEL_RESOURCE_ATTRIBUTES", Value: attrs})

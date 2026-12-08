@@ -37,6 +37,14 @@ docker-dubbod: ## Build a local Linux dubbod image (REPO=/TAG=; BUILD_ALL=false 
 	$(MAKE) $(addprefix build-,$(if $(filter true,$(BUILD_ALL)),$(BINARIES),dubbod)) GOOS=linux BIN_DIR=$(DOCKER_DIR)/$(GOARCH)
 	docker build --platform linux/$(GOARCH) $(if $(DUBBOD_BASE_IMAGE),--build-arg BASE_IMAGE=$(DUBBOD_BASE_IMAGE)) -f dubbod/discovery/docker/dockerfile.dubbod -t $(IMAGE) $(DOCKER_DIR)
 
+.PHONY: test-dubbosdk-java
+test-dubbosdk-java: ## Run unit tests for Java dubbosdk.
+	mvn -f dubbosdk/java/pom.xml -B test
+
+.PHONY: docker-dubbosdk
+docker-dubbosdk: ## Build the unified initContainer image for dubbosdk (REPO=/TAG=).
+	docker build --platform linux/$(GOARCH) -f dubbosdk/docker/dockerfile.agent -t $(if $(SDK_AGENT_IMAGE),$(SDK_AGENT_IMAGE),$(REPO)/dubbo-sdk-agent:$(TAG)) .
+
 .PHONY: clone-examples
 clone-examples: ## Copy examples/ next to the binaries for release packaging.
 	mkdir -p $(BIN_DIR)
