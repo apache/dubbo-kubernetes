@@ -37,15 +37,35 @@ docker-dubbod: ## Build a local Linux dubbod image (REPO=/TAG=; BUILD_ALL=false 
 	$(MAKE) $(addprefix build-,$(if $(filter true,$(BUILD_ALL)),$(BINARIES),dubbod)) GOOS=linux BIN_DIR=$(DOCKER_DIR)/$(GOARCH)
 	docker build --platform linux/$(GOARCH) $(if $(DUBBOD_BASE_IMAGE),--build-arg BASE_IMAGE=$(DUBBOD_BASE_IMAGE)) -f dubbod/discovery/docker/dockerfile.dubbod -t $(IMAGE) $(DOCKER_DIR)
 
-.PHONY: test-dubbosdk-rust
-test-dubbosdk-rust: ## Run unit tests for Rust dubbosdk.
-	cargo test --manifest-path dubbosdk/rust/Cargo.toml
+.PHONY: test-dubbosdk
+test-dubbosdk: test-dubbosdk-java test-dubbosdk-nodejs test-dubbosdk-golang test-dubbosdk-rust ## Run unit tests for all dubbosdk SDKs.
+
+.PHONY: test-dubbosdk-java
+test-dubbosdk-java: ## Run unit tests for Java dubbosdk.
+	mvn -f dubbosdk/java/pom.xml -B test
+
 .PHONY: test-dubbosdk-nodejs
 test-dubbosdk-nodejs: ## Run unit tests for Node.js dubbosdk.
 	node --test dubbosdk/nodejs/test/*.test.js
+
 .PHONY: test-dubbosdk-golang
 test-dubbosdk-golang: ## Run unit tests for Golang dubbosdk.
 	go test ./dubbosdk/golang/...
+
+.PHONY: test-dubbosdk-rust
+test-dubbosdk-rust: ## Run unit tests for Rust dubbosdk.
+	cargo test --manifest-path dubbosdk/rust/Cargo.toml
+
+.PHONY: build-dubbosdk
+build-dubbosdk: ## Build unified dubbosdk runtime artifacts into bin/dubbosdk/.
+	mkdir -p $(BIN_DIR)/dubbosdk/java $(BIN_DIR)/dubbosdk/nodejs
+	mvn -f dubbosdk/java/pom.xml -B package
+	cp dubbosdk/java/target/dubbo-sdk-agent.jar $(BIN_DIR)/dubbosdk/java/dubbo-sdk-agent.jar
+	cp -r dubbosdk/nodejs/package.json dubbosdk/nodejs/preload.js dubbosdk/nodejs/lib $(BIN_DIR)/dubbosdk/nodejs/
+
+.PHONY: docker-dubbosdk
+docker-dubbosdk: ## Build the unified initContainer image for dubbosdk (REPO=/TAG=).
+	docker build --platform linux/$(GOARCH) -f dubbosdk/docker/dockerfile.agent -t $(if $(SDK_AGENT_IMAGE),$(SDK_AGENT_IMAGE),$(REPO)/dubbo-sdk-agent:$(TAG)) .
 
 .PHONY: clone-examples
 clone-examples: ## Copy examples/ next to the binaries for release packaging.
