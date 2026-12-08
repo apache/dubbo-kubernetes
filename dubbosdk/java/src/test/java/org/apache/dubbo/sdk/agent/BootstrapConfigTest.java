@@ -50,23 +50,13 @@ class BootstrapConfigTest {
                   ],
                   "node": {
                     "id": "inherent~10.0.0.8~order.shop~shop.svc.cluster.local"
-                  },
-                  "telemetry": {
-                    "tracing_enabled": true,
-                    "metrics_enabled": true,
-                    "otlp_endpoint": "http://otel.dubbo-system.svc:4318",
-                    "sampling_ratio": 0.5,
-                    "resource_attributes": {"env": "staging"}
                   }
                 }
                 """);
 
         BootstrapConfig cfg = BootstrapConfig.load(Map.of(
                 "DUBBO_SDK_AGENT_BOOTSTRAP", bootstrapFile.toString(),
-                "POD_NAMESPACE", "shop",
-                "OTEL_SERVICE_NAME", "order.shop",
-                "OTEL_TRACES_SAMPLER_ARG", "0.25",
-                "OTEL_RESOURCE_ATTRIBUTES", "team=core,region=us-east"
+                "POD_NAMESPACE", "shop"
         ), "");
 
         assertEquals("dubbod.dubbo-system.svc:26012", cfg.getXdsServerUri());
@@ -75,26 +65,18 @@ class BootstrapConfigTest {
         assertEquals("/etc/dubbo/proxy/cert-chain.pem", cfg.getCertChainPath());
         assertEquals("/etc/dubbo/proxy/key.pem", cfg.getPrivateKeyPath());
         assertEquals("/etc/dubbo/proxy/root-cert.pem", cfg.getRootCertPath());
-        assertTrue(cfg.isTracingEnabled());
-        assertEquals("http://otel.dubbo-system.svc:4318", cfg.getOtlpEndpoint());
-        assertEquals(0.25, cfg.getSamplingRatio(), 0.0001);
-        assertEquals("staging", cfg.getResourceAttributes().get("env"));
-        assertEquals("core", cfg.getResourceAttributes().get("team"));
-        assertEquals("us-east", cfg.getResourceAttributes().get("region"));
     }
 
     @Test
-    void respectsExporterDisableFlags() throws Exception {
+    void fallsBackToEnvDefaults() throws Exception {
         BootstrapConfig cfg = BootstrapConfig.load(Map.of(
                 "XDS_ADDRESS", "127.0.0.1:26012",
-                "OTEL_TRACES_EXPORTER", "none",
-                "OTEL_METRICS_EXPORTER", "none",
-                "OTEL_LOGS_EXPORTER", "none"
+                "POD_NAMESPACE", "shop",
+                "TRUST_DOMAIN", "mesh.local"
         ), "");
 
         assertEquals("127.0.0.1:26012", cfg.getXdsServerUri());
-        assertFalse(cfg.isTracingEnabled());
-        assertFalse(cfg.isMetricsEnabled());
-        assertFalse(cfg.isLoggingEnabled());
+        assertEquals("shop", cfg.getNamespace());
+        assertEquals("mesh.local", cfg.getTrustDomain());
     }
 }
