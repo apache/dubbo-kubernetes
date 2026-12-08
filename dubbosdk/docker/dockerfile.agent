@@ -26,6 +26,10 @@ RUN mvn -B -DskipTests package
 
 FROM ${BASE_IMAGE}
 WORKDIR /agent
+COPY --from=builder /src/target/dubbo-sdk-agent.jar /agent/dubbo-sdk-agent.jar
+COPY dubbosdk/nodejs/package.json /agent/nodejs/package.json
+COPY dubbosdk/nodejs/preload.js /agent/nodejs/preload.js
+COPY dubbosdk/nodejs/lib /agent/nodejs/lib
 COPY --from=java-builder /src/target/dubbo-sdk-agent.jar /agent/java/dubbo-sdk-agent.jar
 USER 65532:65532
 ENTRYPOINT ["sh", "-c", "cp -r /agent/${DUBBO_SDK_AGENT_RUNTIME:-java}/. /var/run/dubbo/sdk-agent/"]
