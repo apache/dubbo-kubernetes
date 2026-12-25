@@ -357,6 +357,101 @@ public class ContainerJavaProbe {
 		}
 	})
 
+	t.Run("Java-Container-XdsTransport-ASM-mTLS", func(t *testing.T) {
+		agentDir := runInitContainer(t, "java")
+		workDir := t.TempDir()
+		xdsDir := filepath.Join(workDir, "org", "apache", "dubbo", "xds", "transport")
+		triDir := filepath.Join(workDir, "org", "apache", "dubbo", "rpc", "protocol", "tri")
+		if err := os.MkdirAll(xdsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(triDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		xdsTransportSrc := `package org.apache.dubbo.xds.transport;
+import javax.net.ssl.SSLContext;
+public class XdsTransport {
+    public static class Builder {
+        public SSLContext injectedSslContext;
+        public Builder useTransportSecurity() { return this; }
+        public Builder sslContext(SSLContext ctx) { this.injectedSslContext = ctx; return this; }
+    }
+    public static Builder connect() {
+        Builder builder = new Builder();
+        builder.useTransportSecurity();
+        return builder;
+    }
+}
+`
+		tripleInvokerSrc := `package org.apache.dubbo.rpc.protocol.tri;
+public class TripleInvoker {
+    public String doInvoke() { return "ok"; }
+}
+`
+		mainSrc := `import org.apache.dubbo.sdk.agent.instrument.DubboSdkRuntimeBridge;
+import org.apache.dubbo.xds.transport.XdsTransport;
+import org.apache.dubbo.rpc.protocol.tri.TripleInvoker;
+public class AsmContainerProbe {
+    public static void main(String[] args) throws Exception {
+        if (!"/etc/dubbo/proxy/triple-bootstrap.json".equals(System.getenv("GRPC_XDS_BOOTSTRAP"))) {
+            throw new IllegalStateException("GRPC_XDS_BOOTSTRAP not set");
+        }
+        XdsTransport.Builder b = XdsTransport.connect();
+        if (b.injectedSslContext == null) {
+            throw new IllegalStateException("ASM hook did not inject SSLContext into XdsTransport");
+        }
+        new TripleInvoker().doInvoke();
+        if (DubboSdkRuntimeBridge.getXdsTransportTlsHookCount() < 1 ||
+            DubboSdkRuntimeBridge.getTripleInvokerHookCount() < 1) {
+            throw new IllegalStateException("ASM hook counters did not increment");
+        }
+        var caps = DubboSdkRuntimeBridge.getDetectedCapabilities();
+        if (!caps.contains("dubbo-xds") || !caps.contains("dubbo-triple")) {
+            throw new IllegalStateException("missing detected capabilities: " + caps);
+        }
+        System.out.println("JAVA_ASM_CONTAINER_OK:" + caps);
+    }
+}
+`
+		if err := os.WriteFile(filepath.Join(xdsDir, "XdsTransport.java"), []byte(xdsTransportSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(triDir, "TripleInvoker.java"), []byte(tripleInvokerSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "AsmContainerProbe.java"), []byte(mainSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		javaImage := os.Getenv("DUBBO_E2E_JAVA_IMAGE")
+		if javaImage == "" {
+			javaImage = "maven:3.9.9-eclipse-temurin-17"
+		}
+		cmd := exec.Command(
+			"docker", "run", "--rm",
+			"--add-host=host.docker.internal:host-gateway",
+			"-v", agentDir+":/var/run/dubbo/sdk-agent:ro",
+			"-v", proxyDir+":/etc/dubbo/proxy:ro",
+			"-v", workDir+":/work",
+			"-w", "/work",
+			"-e", "JAVA_TOOL_OPTIONS=-javaagent:/var/run/dubbo/sdk-agent/dubbo-sdk-agent.jar",
+			"-e", "GRPC_XDS_BOOTSTRAP=/etc/dubbo/proxy/triple-bootstrap.json",
+			"-e", "DUBBO_SDK_AGENT_BOOTSTRAP=/etc/dubbo/proxy/triple-bootstrap.json",
+			"-e", "DUBBO_CA_ROOT_CERT=/etc/dubbo/proxy/root-cert.pem",
+			"-e", "DUBBO_CERT_CHAIN=/etc/dubbo/proxy/cert-chain.pem",
+			"-e", "DUBBO_PRIVATE_KEY=/etc/dubbo/proxy/key.pem",
+			javaImage,
+			"sh", "-c", "javac -cp /var/run/dubbo/sdk-agent/dubbo-sdk-agent.jar org/apache/dubbo/xds/transport/XdsTransport.java org/apache/dubbo/rpc/protocol/tri/TripleInvoker.java AsmContainerProbe.java && java AsmContainerProbe",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("Java ASM container E2E failed: %v\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), "JAVA_ASM_CONTAINER_OK:") {
+			t.Fatalf("unexpected Java ASM container output: %s", string(out))
+		}
+	})
+
 	t.Run("NodeJS-Container-AutoInject-mTLS", func(t *testing.T) {
 		agentDir := runInitContainer(t, "nodejs")
 		if _, err := os.Stat(filepath.Join(agentDir, "preload.js")); err != nil {

@@ -14,11 +14,13 @@
 // limitations under the License.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::bootstrap::BootstrapConfig;
+use crate::cert_manager::CertificateManager;
 use crate::proto_wire::{self, H2GrpcAdsStream};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +122,7 @@ impl XdsSnapshot {
 
 pub struct TripleXdsClient {
     config: BootstrapConfig,
+    cert_manager: Option<Arc<CertificateManager>>,
     snapshot: RwLock<XdsSnapshot>,
     connected: AtomicBool,
     listener_names: RwLock<Vec<String>>,
@@ -127,8 +130,16 @@ pub struct TripleXdsClient {
 
 impl TripleXdsClient {
     pub fn new(config: BootstrapConfig) -> Self {
+        Self::with_cert_manager(config, None)
+    }
+
+    pub fn with_cert_manager(
+        config: BootstrapConfig,
+        cert_manager: Option<Arc<CertificateManager>>,
+    ) -> Self {
         Self {
             config,
+            cert_manager,
             snapshot: RwLock::new(XdsSnapshot::empty()),
             connected: AtomicBool::new(false),
             listener_names: RwLock::new(Vec::new()),
@@ -165,8 +176,33 @@ impl TripleXdsClient {
     }
 
     pub fn sync_once(&self) -> bool {
-        let addr = strip_scheme(&self.config.xds_server_uri);
-        let mut stream = match H2GrpcAdsStream::connect(&addr, Duration::from_secs(5)) {
+        let raw_uri = self.config.xds_server_uri.trim();
+        let use_tls = if raw_uri.starts_with("http://") {
+            false
+        } else if raw_uri.starts_with("https://") {
+            true
+        } else {
+            self.config.tls_enabled
+        };
+        let addr = strip_scheme(raw_uri);
+        let stream_res = if use_tls {
+            let server_name = extract_host(&addr);
+            match self.load_tls_materials() {
+                Ok((root_pem, cert_pem, key_pem)) => H2GrpcAdsStream::connect_tls(
+                    &addr,
+                    &server_name,
+                    &root_pem,
+                    &cert_pem,
+                    &key_pem,
+                    Duration::from_secs(5),
+                ),
+                Err(e) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            }
+        } else {
+            H2GrpcAdsStream::connect(&addr, Duration::from_secs(5))
+        };
+
+        let mut stream = match stream_res {
             Ok(s) => s,
             Err(_) => {
                 self.connected.store(false, Ordering::Relaxed);
@@ -307,6 +343,35 @@ impl TripleXdsClient {
                 return Ok(resp);
             }
         }
+    }
+}
+
+fn extract_host(addr: &str) -> String {
+    if let Some(rest) = addr.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return rest[..end].to_string();
+        }
+    }
+    match addr.rsplit_once(':') {
+        Some((host, _)) if !host.is_empty() => host.to_string(),
+        _ => addr.to_string(),
+    }
+}
+
+impl TripleXdsClient {
+    fn load_tls_materials(&self) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
+        if let Some(cm) = &self.cert_manager {
+            let _ = cm.reload_if_changed();
+            let mats = cm.materials()?;
+            return Ok((mats.root_cert_pem, mats.cert_chain_pem, mats.private_key_pem));
+        }
+        let root = fs::read(&self.config.root_cert_path)
+            .map_err(|e| format!("read root cert {}: {e}", self.config.root_cert_path))?;
+        let cert = fs::read(&self.config.cert_chain_path)
+            .map_err(|e| format!("read cert chain {}: {e}", self.config.cert_chain_path))?;
+        let key = fs::read(&self.config.private_key_path)
+            .map_err(|e| format!("read private key {}: {e}", self.config.private_key_path))?;
+        Ok((root, cert, key))
     }
 }
 

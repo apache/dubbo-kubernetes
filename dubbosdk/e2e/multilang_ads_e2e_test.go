@@ -39,6 +39,7 @@ import (
 	"github.com/apache/dubbo-kubernetes/pkg/kube/krt"
 	"github.com/apache/dubbo-kubernetes/pkg/security"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 type e2eStaticSD struct {
@@ -272,6 +273,51 @@ public class AdsProbe {
 		}
 		if got := strings.TrimSpace(string(out)); got != wantAddr {
 			t.Fatalf("Rust resolved = %q, want %q", got, wantAddr)
+		}
+	})
+
+	t.Run("rust-mtls", func(t *testing.T) {
+		if _, err := exec.LookPath("cargo"); err != nil {
+			t.Skip("cargo not installed")
+		}
+		certs := generateContainerMTLSBundle(t)
+		mtlsSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(certs.serverTLS)))
+		ds.Register(mtlsSrv)
+		mlis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen mTLS: %v", err)
+		}
+		go func() { _ = mtlsSrv.Serve(mlis) }()
+		defer mtlsSrv.Stop()
+
+		certDir := t.TempDir()
+		rootFile := filepath.Join(certDir, "root-cert.pem")
+		certFile := filepath.Join(certDir, "cert-chain.pem")
+		keyFile := filepath.Join(certDir, "key.pem")
+		if err := os.WriteFile(rootFile, certs.rootPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(certFile, certs.clientPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keyFile, certs.clientKey, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		manifest := filepath.Join(root, "dubbosdk", "rust", "Cargo.toml")
+		cmd := exec.Command("cargo", "run", "--quiet", "--manifest-path", manifest, "--bin", "ads_probe", "--", "https://"+mlis.Addr().String(), domain, methodPath)
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(),
+			"DUBBO_CA_ROOT_CERT="+rootFile,
+			"DUBBO_CERT_CHAIN="+certFile,
+			"DUBBO_PRIVATE_KEY="+keyFile,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("Rust mTLS ADS E2E failed: %v\n%s", err, string(out))
+		}
+		if got := strings.TrimSpace(string(out)); got != wantAddr {
+			t.Fatalf("Rust mTLS resolved = %q, want %q", got, wantAddr)
 		}
 	})
 }
