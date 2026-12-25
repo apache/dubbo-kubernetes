@@ -25,10 +25,12 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
 import java.lang.reflect.Method;
 import java.util.Collections;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * Global in-process bridge exposing active xDS resolution, mTLS SSLContext,
@@ -47,6 +49,8 @@ public final class DubboSdkRuntimeBridge {
     private static final AtomicReference<TripleInstrumentationTransformer> TRANSFORMER = new AtomicReference<>();
     private static final AtomicLong XDS_TRANSPORT_TLS_HOOK_COUNT = new AtomicLong();
     private static final AtomicLong TRIPLE_INVOKER_HOOK_COUNT = new AtomicLong();
+    private static final AtomicLong TRIPLE_PROTOCOL_URL_REWRITE_COUNT = new AtomicLong();
+    private static final AtomicLong NETTY_SSL_SUPPLIER_HOOK_COUNT = new AtomicLong();
 
     private DubboSdkRuntimeBridge() {
     }
@@ -70,6 +74,8 @@ public final class DubboSdkRuntimeBridge {
         TRANSFORMER.set(null);
         XDS_TRANSPORT_TLS_HOOK_COUNT.set(0);
         TRIPLE_INVOKER_HOOK_COUNT.set(0);
+        TRIPLE_PROTOCOL_URL_REWRITE_COUNT.set(0);
+        NETTY_SSL_SUPPLIER_HOOK_COUNT.set(0);
     }
 
     public static Optional<XdsSnapshot.Endpoint> resolveEndpoint(String serviceDomain, String path) {
@@ -165,5 +171,113 @@ public final class DubboSdkRuntimeBridge {
      */
     public static void onTripleInvokerObserved(Object invoker) {
         TRIPLE_INVOKER_HOOK_COUNT.incrementAndGet();
+    }
+
+    public static long getTripleProtocolUrlRewriteCount() {
+        return TRIPLE_PROTOCOL_URL_REWRITE_COUNT.get();
+    }
+
+    public static long getNettySslSupplierHookCount() {
+        return NETTY_SSL_SUPPLIER_HOOK_COUNT.get();
+    }
+
+    /**
+     * Invoked by ASM-rewritten org.apache.dubbo.rpc.protocol.tri.TripleProtocol.refer(Class, URL)
+     * so pure-Triple clients without dubbo-xds transparently resolve xDS endpoints and enable mTLS.
+     */
+    public static Object rewriteTripleUrl(Object urlObj) {
+        if (urlObj == null) {
+            return null;
+        }
+        try {
+            Class<?> urlCls = urlObj.getClass();
+            String host = (String) urlCls.getMethod("getHost").invoke(urlObj);
+            int port = (Integer) urlCls.getMethod("getPort").invoke(urlObj);
+            String path = (String) urlCls.getMethod("getPath").invoke(urlObj);
+            String lookupPath = (path == null || path.isEmpty()) ? "/" : (path.startsWith("/") ? path : "/" + path);
+
+            Object current = urlObj;
+            if (host != null && !host.isEmpty()) {
+                String domainWithPort = port > 0 ? host + ":" + port : host;
+                Optional<XdsSnapshot.Endpoint> ep = resolveEndpoint(domainWithPort, lookupPath);
+                if (ep.isEmpty()) {
+                    ep = resolveEndpoint(host, lookupPath);
+                }
+                if (ep.isPresent()) {
+                    current = urlCls.getMethod("setHost", String.class).invoke(current, ep.get().host());
+                    current = urlCls.getMethod("setPort", int.class).invoke(current, ep.get().port());
+                    TRIPLE_PROTOCOL_URL_REWRITE_COUNT.incrementAndGet();
+                }
+            }
+            if (CERT_MANAGER.get() != null) {
+                try {
+                    current = urlCls.getMethod("addParameter", String.class, String.class)
+                            .invoke(current, "ssl-enabled", "true");
+                } catch (NoSuchMethodException ignored) {
+                    // Fail-open if custom URL lacks addParameter(String, String).
+                }
+            }
+            return current;
+        } catch (Throwable ignored) {
+            return urlObj;
+        }
+    }
+
+    /**
+     * Invoked by ASM-rewritten org.apache.dubbo.remoting.transport.netty4.ssl.SslContexts.clientSslContexts(URL)
+     * so pure-Triple Netty4 connections use hot-reloading workload mTLS when no explicit user CertManager TLS is set.
+     */
+    @SuppressWarnings("unchecked")
+    public static Supplier<Object> enhanceNettyClientSslContextSupplier(Supplier<?> origSupplier, Object urlObj) {
+        Supplier<Object> fallback = (Supplier<Object>) origSupplier;
+        return () -> {
+            Object existing = fallback != null ? fallback.get() : null;
+            return enhanceNettyClientSslContext(existing, urlObj);
+        };
+    }
+
+    /**
+     * Invoked by ASM-rewritten org.apache.dubbo.remoting.transport.netty4.ssl.SslContexts.buildClientSslContext(URL)
+     * across Apache Dubbo 3.3.x releases.
+     */
+    public static Object enhanceNettyClientSslContext(Object existing, Object urlObj) {
+        NETTY_SSL_SUPPLIER_HOOK_COUNT.incrementAndGet();
+        if (existing != null) {
+            return existing;
+        }
+        CertificateManager cm = CERT_MANAGER.get();
+        if (cm == null) {
+            return null;
+        }
+        ClassLoader cl = urlObj != null ? urlObj.getClass().getClassLoader() : DubboSdkRuntimeBridge.class.getClassLoader();
+        Object nettyCtx = tryBuildNettyH2ClientSslContext(cm, cl);
+        return nettyCtx != null ? nettyCtx : cm.getSslContext();
+    }
+
+    private static Object tryBuildNettyH2ClientSslContext(CertificateManager cm, ClassLoader cl) {
+        try {
+            Class<?> sslCtxBuilderCls = Class.forName("io.netty.handler.ssl.SslContextBuilder", true, cl);
+            Object builder = sslCtxBuilderCls.getMethod("forClient").invoke(null);
+            Class<?> builderCls = builder.getClass();
+            builderCls.getMethod("keyManager", KeyManager.class).invoke(builder, cm.getKeyManager());
+            builderCls.getMethod("trustManager", TrustManager.class).invoke(builder, cm.getTrustManager());
+            try {
+                Class<?> apnCls = Class.forName("io.netty.handler.ssl.ApplicationProtocolConfig", true, cl);
+                Class<?> protoCls = Class.forName("io.netty.handler.ssl.ApplicationProtocolConfig$Protocol", true, cl);
+                Class<?> selCls = Class.forName("io.netty.handler.ssl.ApplicationProtocolConfig$SelectorFailureBehavior", true, cl);
+                Class<?> selectedCls = Class.forName("io.netty.handler.ssl.ApplicationProtocolConfig$SelectedListenerFailureBehavior", true, cl);
+                Object apn = apnCls.getConstructor(protoCls, selCls, selectedCls, Iterable.class).newInstance(
+                        Enum.valueOf((Class<Enum>) protoCls, "ALPN"),
+                        Enum.valueOf((Class<Enum>) selCls, "NO_ADVERTISE"),
+                        Enum.valueOf((Class<Enum>) selectedCls, "ACCEPT"),
+                        List.of("h2", "http/1.1"));
+                builderCls.getMethod("applicationProtocolConfig", apnCls).invoke(builder, apn);
+            } catch (Throwable ignored) {
+                // Proceed without ALPN override if Netty ALPN classes differ.
+            }
+            return builderCls.getMethod("build").invoke(builder);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 }

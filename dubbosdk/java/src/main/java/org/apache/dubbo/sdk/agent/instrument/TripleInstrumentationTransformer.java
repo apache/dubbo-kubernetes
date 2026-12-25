@@ -41,6 +41,8 @@ public final class TripleInstrumentationTransformer implements ClassFileTransfor
 
     private static final String XDS_TRANSPORT_CLASS = "org/apache/dubbo/xds/transport/XdsTransport";
     private static final String TRIPLE_INVOKER_CLASS = "org/apache/dubbo/rpc/protocol/tri/TripleInvoker";
+    private static final String TRIPLE_PROTOCOL_CLASS = "org/apache/dubbo/rpc/protocol/tri/TripleProtocol";
+    private static final String NETTY4_SSL_CONTEXTS_CLASS = "org/apache/dubbo/remoting/transport/netty4/ssl/SslContexts";
     private static final String BRIDGE_INTERNAL_NAME = "org/apache/dubbo/sdk/agent/instrument/DubboSdkRuntimeBridge";
 
     private static final Map<String, String> TARGET_CAPABILITIES = createTargetCapabilities();
@@ -82,6 +84,12 @@ public final class TripleInstrumentationTransformer implements ClassFileTransfor
             }
             if (TRIPLE_INVOKER_CLASS.equals(className)) {
                 return rewriteTripleInvoker(classfileBuffer);
+            }
+            if (TRIPLE_PROTOCOL_CLASS.equals(className)) {
+                return rewriteTripleProtocol(classfileBuffer);
+            }
+            if (NETTY4_SSL_CONTEXTS_CLASS.equals(className)) {
+                return rewriteNetty4SslContexts(classfileBuffer);
             }
         } catch (Throwable ignored) {
             // Fail-open: never break target JVM class loading.
@@ -152,6 +160,97 @@ public final class TripleInstrumentationTransformer implements ClassFileTransfor
                         modified[0] = true;
                     }
                 };
+            }
+        };
+        reader.accept(visitor, 0);
+        return modified[0] ? writer.toByteArray() : null;
+    }
+
+    private static byte[] rewriteTripleProtocol(byte[] classfileBuffer) {
+        ClassReader reader = new ClassReader(classfileBuffer);
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+        final boolean[] modified = {false};
+        ClassVisitor visitor = new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                if (!"refer".equals(name) || (access & Opcodes.ACC_STATIC) != 0
+                        || !descriptor.startsWith("(Ljava/lang/Class;Lorg/apache/dubbo/common/URL;)")) {
+                    return mv;
+                }
+                return new MethodVisitor(Opcodes.ASM9, mv) {
+                    @Override
+                    public void visitCode() {
+                        super.visitCode();
+                        super.visitVarInsn(Opcodes.ALOAD, 2);
+                        super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                BRIDGE_INTERNAL_NAME,
+                                "rewriteTripleUrl",
+                                "(Ljava/lang/Object;)Ljava/lang/Object;",
+                                false);
+                        super.visitTypeInsn(Opcodes.CHECKCAST, "org/apache/dubbo/common/URL");
+                        super.visitVarInsn(Opcodes.ASTORE, 2);
+                        modified[0] = true;
+                    }
+                };
+            }
+        };
+        reader.accept(visitor, 0);
+        return modified[0] ? writer.toByteArray() : null;
+    }
+
+    private static byte[] rewriteNetty4SslContexts(byte[] classfileBuffer) {
+        ClassReader reader = new ClassReader(classfileBuffer);
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+        final boolean[] modified = {false};
+        ClassVisitor visitor = new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                if ((access & Opcodes.ACC_STATIC) == 0) {
+                    return mv;
+                }
+                if ("clientSslContexts".equals(name)
+                        && "(Lorg/apache/dubbo/common/URL;)Ljava/util/function/Supplier;".equals(descriptor)) {
+                    return new MethodVisitor(Opcodes.ASM9, mv) {
+                        @Override
+                        public void visitInsn(int opcode) {
+                            if (opcode == Opcodes.ARETURN) {
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
+                                super.visitMethodInsn(
+                                        Opcodes.INVOKESTATIC,
+                                        BRIDGE_INTERNAL_NAME,
+                                        "enhanceNettyClientSslContextSupplier",
+                                        "(Ljava/util/function/Supplier;Ljava/lang/Object;)Ljava/util/function/Supplier;",
+                                        false);
+                                modified[0] = true;
+                            }
+                            super.visitInsn(opcode);
+                        }
+                    };
+                }
+                if ("buildClientSslContext".equals(name)
+                        && "(Lorg/apache/dubbo/common/URL;)Lio/netty/handler/ssl/SslContext;".equals(descriptor)) {
+                    return new MethodVisitor(Opcodes.ASM9, mv) {
+                        @Override
+                        public void visitInsn(int opcode) {
+                            if (opcode == Opcodes.ARETURN) {
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
+                                super.visitMethodInsn(
+                                        Opcodes.INVOKESTATIC,
+                                        BRIDGE_INTERNAL_NAME,
+                                        "enhanceNettyClientSslContext",
+                                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                                        false);
+                                super.visitTypeInsn(Opcodes.CHECKCAST, "io/netty/handler/ssl/SslContext");
+                                modified[0] = true;
+                            }
+                            super.visitInsn(opcode);
+                        }
+                    };
+                }
+                return mv;
             }
         };
         reader.accept(visitor, 0);

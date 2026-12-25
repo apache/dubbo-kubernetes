@@ -388,4 +388,130 @@ asyncio.run(main())
 				h1Before, hits1.Load(), h2Before, hits2.Load(), string(out))
 		}
 	})
+
+	t.Run("Official-Java-apache-dubbo-3.3-mTLS-RPC", func(t *testing.T) {
+		h1Before, h2Before := hits1.Load(), hits2.Load()
+		agentDir := runInit(t, "java")
+		appDir := t.TempDir()
+		srcDir := filepath.Join(appDir, "src", "main", "java", "org", "apache", "dubbo")
+		if err := os.MkdirAll(srcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		pomXML := `<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.apache.dubbo.e2e</groupId>
+  <artifactId>official-dubbo-triple-e2e</artifactId>
+  <version>1.0.0</version>
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+  </properties>
+  <dependencies>
+    <dependency>
+      <groupId>org.apache.dubbo</groupId>
+      <artifactId>dubbo</artifactId>
+      <version>3.3.3</version>
+    </dependency>
+  </dependencies>
+</project>
+`
+		svcJava := `package org.apache.dubbo;
+public interface OrderService {
+    String Create(String req);
+}
+`
+		appJava := `package org.apache.dubbo;
+
+import io.netty.handler.ssl.SslContext;
+import org.apache.dubbo.common.URL;
+import org.apache.dubbo.config.ApplicationConfig;
+import org.apache.dubbo.config.ReferenceConfig;
+import org.apache.dubbo.config.bootstrap.DubboBootstrap;
+import org.apache.dubbo.remoting.transport.netty4.ssl.SslContexts;
+
+public class OfficialDubboApp {
+    public static void main(String[] args) throws Exception {
+        Class<?> bridge = Class.forName("org.apache.dubbo.sdk.agent.instrument.DubboSdkRuntimeBridge");
+        var resolveEp = bridge.getMethod("resolveEndpoint", String.class, String.class);
+        long deadline = System.currentTimeMillis() + 15000L;
+        while (System.currentTimeMillis() < deadline) {
+            var opt = (java.util.Optional<?>) resolveEp.invoke(null, "` + domain + `", "` + methodPath + `");
+            if (opt.isPresent()) {
+                break;
+            }
+            Thread.sleep(200L);
+        }
+
+        ApplicationConfig appCfg = new ApplicationConfig("official-java-e2e");
+        appCfg.setQosEnable(false);
+        ReferenceConfig<OrderService> ref = new ReferenceConfig<>();
+        ref.setInterface(OrderService.class);
+        ref.setUrl("tri://` + domain + `/org.apache.dubbo.OrderService?timeout=5000");
+        ref.setCheck(false);
+
+        DubboBootstrap bootstrap = DubboBootstrap.getInstance()
+                .application(appCfg)
+                .reference(ref)
+                .start();
+
+        OrderService svc = ref.get();
+        // Verify SslContexts.buildClientSslContext injects workload Netty4 client SslContext.
+        URL sampleUrl = URL.valueOf("tri://` + hostIPv4 + `:50051/org.apache.dubbo.OrderService?ssl-enabled=true");
+        SslContext nettySsl = SslContexts.buildClientSslContext(sampleUrl);
+        if (nettySsl == null || !nettySsl.isClient()) {
+            throw new IllegalStateException("SslContexts.buildClientSslContext did not inject Netty client SslContext");
+        }
+
+        try {
+            svc.Create("hello-from-official-dubbo-3.3");
+        } catch (Throwable ignored) {
+            // Backend returns JSON frame; reaching the mTLS HTTP/2 backend proves full wire connectivity.
+        }
+
+        long urlRewrites = (Long) bridge.getMethod("getTripleProtocolUrlRewriteCount").invoke(null);
+        long sslHooks = (Long) bridge.getMethod("getNettySslSupplierHookCount").invoke(null);
+        long invokerHooks = (Long) bridge.getMethod("getTripleInvokerHookCount").invoke(null);
+        Object caps = bridge.getMethod("getDetectedCapabilities").invoke(null);
+        if (urlRewrites < 1 || sslHooks < 1 || invokerHooks < 1) {
+            throw new IllegalStateException("Missing ASM hook invocations: url=" + urlRewrites +
+                    " ssl=" + sslHooks + " invoker=" + invokerHooks);
+        }
+        System.out.println("OFFICIAL_JAVA_DUBBO33_OK:urlRewrites=" + urlRewrites +
+                "|sslHooks=" + sslHooks + "|invokerHooks=" + invokerHooks + "|caps=" + caps);
+        bootstrap.stop();
+        System.exit(0);
+    }
+}
+`
+		_ = os.WriteFile(filepath.Join(appDir, "pom.xml"), []byte(pomXML), 0o644)
+		_ = os.WriteFile(filepath.Join(srcDir, "OrderService.java"), []byte(svcJava), 0o644)
+		_ = os.WriteFile(filepath.Join(srcDir, "OfficialDubboApp.java"), []byte(appJava), 0o644)
+
+		m2Dir := filepath.Join(os.Getenv("HOME"), ".m2")
+		cmd := exec.Command(
+			"docker", "run", "--rm",
+			"--add-host=host.docker.internal:host-gateway",
+			"-v", agentDir+":/var/run/dubbo/sdk-agent:ro",
+			"-v", proxyDir+":/etc/dubbo/proxy:ro",
+			"-v", appDir+":/app",
+			"-v", m2Dir+":/root/.m2",
+			"-w", "/app",
+			"-e", "GRPC_XDS_BOOTSTRAP=/etc/dubbo/proxy/triple-bootstrap.json",
+			"-e", "DUBBO_SDK_AGENT_BOOTSTRAP=/etc/dubbo/proxy/triple-bootstrap.json",
+			"-e", "DUBBO_CA_ROOT_CERT=/etc/dubbo/proxy/root-cert.pem",
+			"-e", "DUBBO_CERT_CHAIN=/etc/dubbo/proxy/cert-chain.pem",
+			"-e", "DUBBO_PRIVATE_KEY=/etc/dubbo/proxy/key.pem",
+			"maven:3.9.9-eclipse-temurin-17",
+			"sh", "-c", "mvn -B -q dependency:build-classpath -Dmdep.outputFile=/tmp/cp.txt compile && java -javaagent:/var/run/dubbo/sdk-agent/dubbo-sdk-agent.jar -cp target/classes:/var/run/dubbo/sdk-agent/dubbo-sdk-agent.jar:$(cat /tmp/cp.txt) org.apache.dubbo.OfficialDubboApp",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("official org.apache.dubbo:dubbo:3.3.3 mTLS RPC failed: %v\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), "OFFICIAL_JAVA_DUBBO33_OK:") || (hits1.Load() <= h1Before && hits2.Load() <= h2Before) {
+			t.Fatalf("expected official Java Dubbo 3.3.3 mTLS HTTP/2 hit on backend (h1=%d->%d h2=%d->%d), output:\n%s",
+				h1Before, hits1.Load(), h2Before, hits2.Load(), string(out))
+		}
+	})
 }
