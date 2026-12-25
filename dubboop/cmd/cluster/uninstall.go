@@ -30,9 +30,8 @@ import (
 )
 
 type uninstallArgs struct {
-	// filenames is an array of paths to input DubboOperator CR files.
-	// TODO
-	// filenames string
+	// filenames is a list of paths to input DubboOperator CR files.
+	filenames []string
 	// sets is a string with the format "path=value".
 	sets []string
 	// purge results in deletion of all Dubbo resources.
@@ -43,7 +42,7 @@ type uninstallArgs struct {
 }
 
 func addUninstallFlags(cmd *cobra.Command, args *uninstallArgs) {
-	// cmd.PersistentFlags().StringVarP(&args.filenames, "filenames", "f", "", "The filename of the DubboOperator CR.")
+	cmd.PersistentFlags().StringSliceVarP(&args.filenames, "filename", "f", nil, "Path to DubboOperator CR file(s).")
 	cmd.PersistentFlags().StringArrayVarP(&args.sets, "set", "s", nil, `Override dubboOperator values, such as selecting profiles, etc.`)
 	cmd.PersistentFlags().BoolVar(&args.purge, "purge", false, `Remove all dubbo related source code.`)
 	cmd.PersistentFlags().BoolVarP(&args.skipConfirmation, "skip-confirmation", "y", false, `The skipConfirmation determines whether the user is prompted for confirmation.`)
@@ -93,9 +92,7 @@ func Uninstall(cmd *cobra.Command, ctx cli.Context, rootArgs *RootArgs, uiArgs *
 
 	setFlags := applyFlagAliases(uiArgs.sets)
 
-	files := []string{}
-
-	vals, err := render.MergeInputs(files, setFlags)
+	vals, err := render.MergeInputs(uiArgs.filenames, setFlags)
 	if err != nil {
 		return err
 	}

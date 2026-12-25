@@ -184,6 +184,7 @@ func (fw *fileWatcher) findWorker(path string) (*workerState, string, error) {
 
 	cleanedPath := filepath.Clean(path)
 	parentPath, _ := filepath.Split(cleanedPath)
+	parentPath = filepath.Clean(parentPath)
 
 	ws, workerExists := fw.workers[parentPath]
 	if !workerExists {
