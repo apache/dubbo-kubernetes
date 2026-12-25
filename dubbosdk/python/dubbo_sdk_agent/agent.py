@@ -52,7 +52,9 @@ class DubboSdkAgent:
             config = BootstrapConfig.load(env)
             cert_manager = _load_cert_manager_if_present(config)
             xds_client = TripleXdsClient(config, cert_manager)
-            sdk_detector = SdkDetector()
+            sdk_detector = SdkDetector(
+                post_import_hook=lambda mod: patch_triple_module(mod, cls.get_instance)
+            )
             sdk_detector.install()
 
             if start_background_loops:
@@ -66,6 +68,7 @@ class DubboSdkAgent:
                 cls._instance = agent
             if prev is not None:
                 prev.close()
+            agent.patch_loaded_modules()
             return agent
         except Exception as exc:
             sys.stderr.write(f"[dubbo-sdk-agent-python] initialization failed (fail-open): {exc}\n")

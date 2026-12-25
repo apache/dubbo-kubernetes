@@ -22,6 +22,62 @@ from typing import Any, Callable, Optional, Tuple
 from urllib.parse import urlparse, urlunparse
 
 _PATCHED_ATTR = "_dubbo_sdk_agent_patched"
+_DUBBO_SSL_CONTEXT_ATTR = "dubbo.ssl_context"
+_DUBBO_SSL_ENABLED_KEY = "ssl-enabled"
+
+
+def _is_dubbo_url_object(obj: Any) -> bool:
+    return (
+        obj is not None
+        and not isinstance(obj, str)
+        and hasattr(obj, "host")
+        and hasattr(obj, "port")
+        and hasattr(obj, "parameters")
+        and hasattr(obj, "attributes")
+        and callable(getattr(obj, "replace", None))
+    )
+
+
+def resolve_triple_url_object(
+    url_obj: Any,
+    agent: Any,
+    method_path: str = "/",
+) -> Any:
+    """Rewrites an official apache/dubbo-python dubbo.url.URL via xDS and attaches mTLS SSLContext."""
+    if not agent or not _is_dubbo_url_object(url_obj):
+        return url_obj
+
+    changes: dict[str, Any] = {}
+    hostname = getattr(url_obj, "host", None) or ""
+    port = getattr(url_obj, "port", None)
+    if hostname:
+        domain_with_port = f"{hostname}:{port}" if port else hostname
+        url_path = getattr(url_obj, "path", "") or ""
+        lookup_path = method_path if method_path and method_path != "/" else (
+            f"/{url_path.lstrip('/')}" if url_path else "/"
+        )
+        ep = agent.resolve_endpoint(domain_with_port, lookup_path) or agent.resolve_endpoint(hostname, lookup_path)
+        if ep is not None:
+            changes["host"] = ep.host
+            changes["port"] = ep.port
+
+    ssl_ctx = agent.get_ssl_context() if hasattr(agent, "get_ssl_context") else None
+    if ssl_ctx is not None:
+        attrs = dict(getattr(url_obj, "attributes", {}) or {})
+        if attrs.get(_DUBBO_SSL_CONTEXT_ATTR) is None:
+            attrs[_DUBBO_SSL_CONTEXT_ATTR] = ssl_ctx
+            changes["attributes"] = attrs
+            params = dict(getattr(url_obj, "parameters", {}) or {})
+            if params.get(_DUBBO_SSL_ENABLED_KEY) is None:
+                params[_DUBBO_SSL_ENABLED_KEY] = "true"
+                changes["parameters"] = params
+
+    if not changes:
+        return url_obj
+    try:
+        return url_obj.replace(**changes)
+    except Exception:
+        return url_obj
 
 
 def resolve_triple_target(
@@ -73,16 +129,24 @@ def patch_triple_module(module: Any, agent_provider: Callable[[], Any]) -> bool:
             def _wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
                 agent = agent_provider() if callable(agent_provider) else agent_provider
                 if agent is not None:
-                    if "url" in kwargs and isinstance(kwargs["url"], str):
-                        new_url, ssl_ctx = resolve_triple_target(kwargs["url"], agent)
-                        kwargs["url"] = new_url
-                        if ssl_ctx is not None and kwargs.get("ssl_context") is None:
-                            kwargs["ssl_context"] = ssl_ctx
-                    elif args and isinstance(args[0], str):
-                        new_url, ssl_ctx = resolve_triple_target(args[0], agent)
-                        args = (new_url,) + args[1:]
-                        if ssl_ctx is not None and kwargs.get("ssl_context") is None:
-                            kwargs["ssl_context"] = ssl_ctx
+                    if "url" in kwargs:
+                        raw_url = kwargs["url"]
+                        if _is_dubbo_url_object(raw_url):
+                            kwargs["url"] = resolve_triple_url_object(raw_url, agent)
+                        elif isinstance(raw_url, str):
+                            new_url, ssl_ctx = resolve_triple_target(raw_url, agent)
+                            kwargs["url"] = new_url
+                            if ssl_ctx is not None and kwargs.get("ssl_context") is None:
+                                kwargs["ssl_context"] = ssl_ctx
+                    elif args:
+                        first = args[0]
+                        if _is_dubbo_url_object(first):
+                            args = (resolve_triple_url_object(first, agent),) + args[1:]
+                        elif isinstance(first, str):
+                            new_url, ssl_ctx = resolve_triple_target(first, agent)
+                            args = (new_url,) + args[1:]
+                            if ssl_ctx is not None and kwargs.get("ssl_context") is None:
+                                kwargs["ssl_context"] = ssl_ctx
                 orig(self, *args, **kwargs)
 
             return _wrapped_init

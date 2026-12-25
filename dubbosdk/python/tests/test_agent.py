@@ -316,6 +316,52 @@ class DubboSdkAgentPythonTest(unittest.TestCase):
                 cli = MockTripleClient("https://order.shop.svc.cluster.local:50051/OrderService/Create")
                 self.assertEqual(cli.url, "https://10.30.0.9:50051/OrderService/Create")
                 self.assertIs(cli.ssl_context, agent.get_ssl_context())
+
+                # Verify official apache/dubbo-python dubbo.url.URL object rewriting
+                # and automatic post-import patching via sys.meta_path.
+                pkg_root = Path(tmp) / "fake_site"
+                (pkg_root / "dubbo" / "protocol" / "triple").mkdir(parents=True)
+                (pkg_root / "dubbo" / "__init__.py").write_text("", encoding="utf-8")
+                (pkg_root / "dubbo" / "protocol" / "__init__.py").write_text("", encoding="utf-8")
+                (pkg_root / "dubbo" / "protocol" / "triple" / "__init__.py").write_text("", encoding="utf-8")
+                (pkg_root / "dubbo" / "protocol" / "triple" / "connection.py").write_text(
+                    "class FakeURL:\n"
+                    "    def __init__(self, host, port, path='', parameters=None, attributes=None):\n"
+                    "        self.host = host\n"
+                    "        self.port = port\n"
+                    "        self.path = path\n"
+                    "        self.parameters = dict(parameters or {})\n"
+                    "        self.attributes = dict(attributes or {})\n"
+                    "    def replace(self, **changes):\n"
+                    "        return FakeURL(\n"
+                    "            host=changes.get('host', self.host),\n"
+                    "            port=changes.get('port', self.port),\n"
+                    "            path=changes.get('path', self.path),\n"
+                    "            parameters=changes.get('parameters', self.parameters),\n"
+                    "            attributes=changes.get('attributes', self.attributes),\n"
+                    "        )\n"
+                    "class TripleClient:\n"
+                    "    def __init__(self, url):\n"
+                    "        self.url = url\n",
+                    encoding="utf-8",
+                )
+                import importlib
+                import sys
+                sys.path.insert(0, str(pkg_root))
+                try:
+                    conn_mod = importlib.import_module("dubbo.protocol.triple.connection")
+                    orig_url = conn_mod.FakeURL("order.shop.svc.cluster.local", 50051, "OrderService")
+                    client = conn_mod.TripleClient(orig_url)
+                    self.assertEqual(client.url.host, "10.30.0.9")
+                    self.assertEqual(client.url.port, 50051)
+                    self.assertEqual(client.url.parameters.get("ssl-enabled"), "true")
+                    self.assertIs(client.url.attributes.get("dubbo.ssl_context"), agent.get_ssl_context())
+                    self.assertIn("dubbo-python-triple", agent.detected_capabilities)
+                finally:
+                    sys.path.remove(str(pkg_root))
+                    for k in list(sys.modules.keys()):
+                        if k == "dubbo" or k.startswith("dubbo."):
+                            sys.modules.pop(k, None)
             finally:
                 agent.close()
 
