@@ -18,7 +18,7 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
-const http = require('node:http');
+const http2 = require('node:http2');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
@@ -27,6 +27,7 @@ const { loadBootstrapConfig } = require('../lib/bootstrap');
 const { CertificateManager } = require('../lib/cert_manager');
 const { TripleXdsClient } = require('../lib/xds_client');
 const { DubboSdkAgent } = require('../lib/agent');
+const proto = require('../lib/proto_wire');
 
 test('loads bootstrap JSON and env overrides', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dubbo-node-bs-'));
@@ -94,27 +95,96 @@ test('loads PEM credentials and hot-reloads on rotation', () => {
   }
 });
 
-test('syncs Triple xDS snapshot and selects weighted healthy endpoints', async () => {
-  const payload = JSON.stringify({
-    version_info: 'v7',
-    routes: {
-      'order.shop.svc.cluster.local': [
-        { path_prefix: '/org.apache.dubbo.OrderService/', cluster: 'outbound|50051||order.shop.svc.cluster.local', weight: 100 },
-      ],
-    },
-    endpoints: {
-      'outbound|50051||order.shop.svc.cluster.local': [
-        { host: '10.0.0.1', port: 50051, weight: 2, healthy: true },
-        { host: '10.0.0.2', port: 50051, weight: 1, healthy: true },
-        { host: '10.0.0.3', port: 50051, weight: 5, healthy: false },
-      ],
-    },
+test('syncs Triple ADS over HTTP/2 protobuf and selects weighted healthy endpoints', async () => {
+  const clusterName = 'outbound|50051||order.shop.svc.cluster.local';
+  const routeName = '50051';
+
+  const hcmMsg = proto.encodeBytes(3, proto.encodeString(2, routeName));
+  const apiListener = proto.encodeBytes(1, proto.encodeAny(proto.TYPE_HCM, hcmMsg));
+  const listenerMsg = Buffer.concat([
+    proto.encodeString(1, 'order.shop.svc.cluster.local:50051'),
+    proto.encodeBytes(19, apiListener),
+  ]);
+
+  const routeMatch = proto.encodeString(1, '/org.apache.dubbo.OrderService/');
+  const routeAction = proto.encodeString(1, clusterName);
+  const routeEntry = Buffer.concat([proto.encodeBytes(2, routeMatch), proto.encodeBytes(3, routeAction)]);
+  const vh = Buffer.concat([
+    proto.encodeString(1, 'order-vh'),
+    proto.encodeString(2, 'order.shop.svc.cluster.local'),
+    proto.encodeBytes(3, routeEntry),
+  ]);
+  const routeConfigMsg = Buffer.concat([proto.encodeString(1, routeName), proto.encodeBytes(2, vh)]);
+
+  const clusterMsg = Buffer.concat([
+    proto.encodeString(1, clusterName),
+    proto.encodeBytes(3, proto.encodeString(2, clusterName)),
+  ]);
+
+  const makeLbEp = (host, port, weight, healthStatus) => {
+    const sa = Buffer.concat([proto.encodeString(2, host), proto.encodeUint32(3, port)]);
+    const addr = proto.encodeBytes(1, sa);
+    const ep = proto.encodeBytes(1, addr);
+    const w = proto.encodeUint32(1, weight);
+    return Buffer.concat([
+      proto.encodeBytes(1, ep),
+      proto.encodeUint32(2, healthStatus),
+      proto.encodeBytes(4, w),
+    ]);
+  };
+  const locality = Buffer.concat([
+    proto.encodeBytes(2, makeLbEp('10.0.0.1', 50051, 2, 1)),
+    proto.encodeBytes(2, makeLbEp('10.0.0.2', 50051, 1, 1)),
+    proto.encodeBytes(2, makeLbEp('10.0.0.3', 50051, 5, 2)),
+  ]);
+  const claMsg = Buffer.concat([proto.encodeString(1, clusterName), proto.encodeBytes(2, locality)]);
+
+  const server = http2.createServer();
+  const activeSessions = new Set();
+  server.on('session', (sess) => {
+    activeSessions.add(sess);
+    sess.on('close', () => activeSessions.delete(sess));
+  });
+  server.on('stream', (stream, headers) => {
+    assert.equal(headers[':path'], proto.ADS_PATH);
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc' });
+    const dec = new proto.GrpcFrameDecoder();
+    const sent = new Set();
+    stream.on('data', (chunk) => {
+      for (const msg of dec.push(chunk)) {
+        const text = msg.toString('utf8');
+        let typeUrl = '';
+        let res = null;
+        if (text.includes(proto.TYPE_LISTENER) && !sent.has('lds')) {
+          sent.add('lds');
+          typeUrl = proto.TYPE_LISTENER;
+          res = listenerMsg;
+        } else if (text.includes(proto.TYPE_ROUTE) && !sent.has('rds')) {
+          sent.add('rds');
+          typeUrl = proto.TYPE_ROUTE;
+          res = routeConfigMsg;
+        } else if (text.includes(proto.TYPE_CLUSTER) && !sent.has('cds')) {
+          sent.add('cds');
+          typeUrl = proto.TYPE_CLUSTER;
+          res = clusterMsg;
+        } else if (text.includes(proto.TYPE_ENDPOINT) && !sent.has('eds')) {
+          sent.add('eds');
+          typeUrl = proto.TYPE_ENDPOINT;
+          res = claMsg;
+        }
+        if (res) {
+          const resp = proto.encodeDiscoveryResponse({
+            versionInfo: 'v7',
+            typeUrl,
+            nonce: `n-${typeUrl}`,
+            resources: [{ typeUrl, value: res }],
+          });
+          stream.write(proto.frameGrpcMessage(resp));
+        }
+      }
+    });
   });
 
-  const server = http.createServer((req, res) => {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(payload);
-  });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 
   try {
@@ -140,6 +210,9 @@ test('syncs Triple xDS snapshot and selects weighted healthy endpoints', async (
       client.close();
     }
   } finally {
+    for (const sess of activeSessions) {
+      try { sess.destroy(); } catch (_) {}
+    }
     await new Promise((resolve) => server.close(resolve));
   }
 });

@@ -13,15 +13,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::RwLock;
 use std::time::Duration;
 
 use crate::bootstrap::BootstrapConfig;
-use crate::json::{parse_json, JsonValue};
+use crate::proto_wire::{self, H2GrpcAdsStream};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteRule {
+    pub path_prefix: String,
+    pub cluster_name: String,
+    pub weight: u32,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
@@ -37,17 +42,10 @@ impl Endpoint {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RouteRule {
-    pub path_prefix: String,
-    pub cluster_name: String,
-    pub weight: u32,
-}
-
 pub struct XdsSnapshot {
     pub version: String,
-    pub routes_by_domain: BTreeMap<String, Vec<RouteRule>>,
-    pub endpoints_by_cluster: BTreeMap<String, Vec<Endpoint>>,
+    pub routes_by_domain: HashMap<String, Vec<RouteRule>>,
+    pub endpoints_by_cluster: HashMap<String, Vec<Endpoint>>,
     cursor: AtomicUsize,
 }
 
@@ -55,8 +53,21 @@ impl XdsSnapshot {
     pub fn empty() -> Self {
         Self {
             version: String::new(),
-            routes_by_domain: BTreeMap::new(),
-            endpoints_by_cluster: BTreeMap::new(),
+            routes_by_domain: HashMap::new(),
+            endpoints_by_cluster: HashMap::new(),
+            cursor: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn new(
+        version: String,
+        routes_by_domain: HashMap<String, Vec<RouteRule>>,
+        endpoints_by_cluster: HashMap<String, Vec<Endpoint>>,
+    ) -> Self {
+        Self {
+            version,
+            routes_by_domain,
+            endpoints_by_cluster,
             cursor: AtomicUsize::new(0),
         }
     }
@@ -65,6 +76,11 @@ impl XdsSnapshot {
         let rules = self
             .routes_by_domain
             .get(domain)
+            .or_else(|| {
+                domain
+                    .rsplit_once(':')
+                    .and_then(|(host, _)| self.routes_by_domain.get(host))
+            })
             .or_else(|| self.routes_by_domain.get("*"))?;
         let normalized = if path.is_empty() { "/" } else { path };
         let mut best: Option<&RouteRule> = None;
@@ -74,10 +90,10 @@ impl XdsSnapshot {
             } else {
                 rule.path_prefix.as_str()
             };
-            if normalized.starts_with(prefix) {
-                if best.map_or(true, |b| prefix.len() > b.path_prefix.len()) {
-                    best = Some(rule);
-                }
+            if normalized.starts_with(prefix)
+                && best.map_or(true, |b| prefix.len() > b.path_prefix.len())
+            {
+                best = Some(rule);
             }
         }
         best.map(|r| r.cluster_name.as_str())
@@ -106,6 +122,7 @@ pub struct TripleXdsClient {
     config: BootstrapConfig,
     snapshot: RwLock<XdsSnapshot>,
     connected: AtomicBool,
+    listener_names: RwLock<Vec<String>>,
 }
 
 impl TripleXdsClient {
@@ -114,162 +131,24 @@ impl TripleXdsClient {
             config,
             snapshot: RwLock::new(XdsSnapshot::empty()),
             connected: AtomicBool::new(false),
+            listener_names: RwLock::new(Vec::new()),
         }
     }
 
-    pub fn sync_once(&self) -> bool {
-        let addr = strip_scheme(&self.config.xds_server_uri);
-        let version = self
-            .snapshot
-            .read()
-            .map(|s| s.version.clone())
-            .unwrap_or_default();
-        let body = format!(
-            "{{\"node_id\":\"{}\",\"generator\":\"triple\",\"version_info\":\"{}\"}}",
-            self.config.node_id, version
-        );
-
-        let Ok(mut stream) = TcpStream::connect(addr) else {
-            self.connected.store(false, Ordering::SeqCst);
-            return false;
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
-        let req = format!(
-            "POST /v3/discovery:triple HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-Dubbo-Node-ID: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            self.config.node_id,
-            body.len()
-        );
-        if stream.write_all(req.as_bytes()).is_err() {
-            self.connected.store(false, Ordering::SeqCst);
-            return false;
+    pub fn set_listener_names(&self, names: Vec<String>) {
+        if let Ok(mut guard) = self.listener_names.write() {
+            *guard = names;
         }
-        let mut response = String::new();
-        if stream.read_to_string(&mut response).is_err() {
-            self.connected.store(false, Ordering::SeqCst);
-            return false;
-        }
-        let Some((head, resp_body)) = response.split_once("\r\n\r\n") else {
-            self.connected.store(false, Ordering::SeqCst);
-            return false;
-        };
-        let status_ok = head
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|c| c.parse::<u16>().ok())
-            .map_or(false, |c| (200..300).contains(&c));
-
-        if !status_ok {
-            self.connected.store(false, Ordering::SeqCst);
-            return false;
-        }
-        let trimmed = resp_body.trim();
-        if !trimmed.is_empty() && self.apply_discovery_response_json(trimmed).is_err() {
-            self.connected.store(false, Ordering::SeqCst);
-            return false;
-        }
-        self.connected.store(true, Ordering::SeqCst);
-        true
     }
 
-    pub fn apply_discovery_response_json(&self, raw_json: &str) -> Result<(), String> {
-        let root = parse_json(raw_json)?;
-        let version = root
-            .get("version_info")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_string();
-
-        let mut routes_by_domain = BTreeMap::new();
-        if let Some(routes) = root.get("routes").and_then(JsonValue::as_object) {
-            for (domain, val) in routes {
-                let mut parsed = Vec::new();
-                if let Some(arr) = val.as_array() {
-                    for item in arr {
-                        let cluster = item
-                            .get("cluster")
-                            .and_then(JsonValue::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        if cluster.is_empty() {
-                            continue;
-                        }
-                        let prefix = item
-                            .get("path_prefix")
-                            .and_then(JsonValue::as_str)
-                            .unwrap_or("/")
-                            .to_string();
-                        let weight = item
-                            .get("weight")
-                            .and_then(JsonValue::as_i64)
-                            .unwrap_or(100)
-                            .max(1) as u32;
-                        parsed.push(RouteRule {
-                            path_prefix: prefix,
-                            cluster_name: cluster.to_string(),
-                            weight,
-                        });
-                    }
-                }
-                routes_by_domain.insert(domain.clone(), parsed);
-            }
+    pub fn update_snapshot(&self, next: XdsSnapshot) {
+        if let Ok(mut guard) = self.snapshot.write() {
+            *guard = next;
         }
-
-        let mut endpoints_by_cluster = BTreeMap::new();
-        if let Some(endpoints) = root.get("endpoints").and_then(JsonValue::as_object) {
-            for (cluster, val) in endpoints {
-                let mut parsed = Vec::new();
-                if let Some(arr) = val.as_array() {
-                    for item in arr {
-                        let host = item
-                            .get("host")
-                            .and_then(JsonValue::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        let port = item.get("port").and_then(JsonValue::as_i64).unwrap_or(0);
-                        if host.is_empty() || port <= 0 || port > u16::MAX as i64 {
-                            continue;
-                        }
-                        let weight = item
-                            .get("weight")
-                            .and_then(JsonValue::as_i64)
-                            .unwrap_or(1)
-                            .max(1) as u32;
-                        let healthy = item
-                            .get("healthy")
-                            .and_then(JsonValue::as_bool)
-                            .unwrap_or(true);
-                        parsed.push(Endpoint {
-                            host: host.to_string(),
-                            port: port as u16,
-                            weight,
-                            healthy,
-                        });
-                    }
-                }
-                endpoints_by_cluster.insert(cluster.clone(), parsed);
-            }
-        }
-
-        let mut guard = self
-            .snapshot
-            .write()
-            .map_err(|_| "snapshot lock poisoned".to_string())?;
-        *guard = XdsSnapshot {
-            version,
-            routes_by_domain,
-            endpoints_by_cluster,
-            cursor: AtomicUsize::new(0),
-        };
-        Ok(())
     }
 
-    pub fn resolve_target(&self, service_domain: &str, path: &str) -> Option<Endpoint> {
-        let guard = self.snapshot.read().ok()?;
-        let cluster = guard.resolve_cluster(service_domain, path)?;
-        guard.select_endpoint(cluster)
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
     }
 
     pub fn version(&self) -> String {
@@ -279,16 +158,163 @@ impl TripleXdsClient {
             .unwrap_or_default()
     }
 
-    pub fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::SeqCst)
+    pub fn resolve_target(&self, domain: &str, path: &str) -> Option<Endpoint> {
+        let guard = self.snapshot.read().ok()?;
+        let cluster = guard.resolve_cluster(domain, path)?;
+        guard.select_endpoint(cluster)
+    }
+
+    pub fn sync_once(&self) -> bool {
+        let addr = strip_scheme(&self.config.xds_server_uri);
+        let mut stream = match H2GrpcAdsStream::connect(&addr, Duration::from_secs(5)) {
+            Ok(s) => s,
+            Err(_) => {
+                self.connected.store(false, Ordering::Relaxed);
+                return false;
+            }
+        };
+
+        let subscribed = self
+            .listener_names
+            .read()
+            .map(|v| v.clone())
+            .unwrap_or_default();
+
+        let result = self.run_ads_roundtrip(&mut stream, &subscribed);
+        stream.close();
+        match result {
+            Ok(next) => {
+                self.update_snapshot(next);
+                self.connected.store(true, Ordering::Relaxed);
+                true
+            }
+            Err(_) => {
+                self.connected.store(false, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    fn run_ads_roundtrip(
+        &self,
+        stream: &mut H2GrpcAdsStream,
+        listener_names: &[String],
+    ) -> Result<XdsSnapshot, String> {
+        let mut last_version = self.version();
+        let mut routes_by_domain: HashMap<String, Vec<RouteRule>> = HashMap::new();
+        let mut endpoints_by_cluster: HashMap<String, Vec<Endpoint>> = HashMap::new();
+        let mut rds_names: BTreeSet<String> = BTreeSet::new();
+
+        // 1. LDS
+        let lds_resp = self.send_and_recv(stream, proto_wire::TYPE_LISTENER, listener_names)?;
+        if !lds_resp.version_info.is_empty() {
+            last_version = lds_resp.version_info;
+        }
+        for res in &lds_resp.resources {
+            let (_, rds, inline) = proto_wire::decode_listener(&res.value)?;
+            rds_names.extend(rds);
+            for map in inline {
+                for (d, rules) in map {
+                    routes_by_domain.entry(d).or_default().extend(rules);
+                }
+            }
+        }
+
+        // 2. RDS
+        if !rds_names.is_empty() {
+            let names: Vec<String> = rds_names.into_iter().collect();
+            let rds_resp = self.send_and_recv(stream, proto_wire::TYPE_ROUTE, &names)?;
+            if !rds_resp.version_info.is_empty() {
+                last_version = rds_resp.version_info;
+            }
+            for res in &rds_resp.resources {
+                let map = proto_wire::decode_route_configuration(&res.value)?;
+                for (d, rules) in map {
+                    routes_by_domain.entry(d).or_default().extend(rules);
+                }
+            }
+        }
+
+        // 3. CDS -> 4. EDS
+        let mut clusters: BTreeSet<String> = BTreeSet::new();
+        for rules in routes_by_domain.values() {
+            for r in rules {
+                if !r.cluster_name.is_empty() {
+                    clusters.insert(r.cluster_name.clone());
+                }
+            }
+        }
+        if !clusters.is_empty() {
+            let cnames: Vec<String> = clusters.into_iter().collect();
+            let cds_resp = self.send_and_recv(stream, proto_wire::TYPE_CLUSTER, &cnames)?;
+            let mut eds_names: BTreeSet<String> = BTreeSet::new();
+            for res in &cds_resp.resources {
+                let (_, eds_svc) = proto_wire::decode_cluster(&res.value)?;
+                if !eds_svc.is_empty() {
+                    eds_names.insert(eds_svc);
+                }
+            }
+            if !eds_names.is_empty() {
+                let enames: Vec<String> = eds_names.into_iter().collect();
+                let eds_resp = self.send_and_recv(stream, proto_wire::TYPE_ENDPOINT, &enames)?;
+                if !eds_resp.version_info.is_empty() {
+                    last_version = eds_resp.version_info;
+                }
+                for res in &eds_resp.resources {
+                    let (cname, eps) = proto_wire::decode_cluster_load_assignment(&res.value)?;
+                    if !cname.is_empty() {
+                        endpoints_by_cluster.insert(cname, eps);
+                    }
+                }
+            }
+        }
+
+        Ok(XdsSnapshot::new(
+            last_version,
+            routes_by_domain,
+            endpoints_by_cluster,
+        ))
+    }
+
+    fn send_and_recv(
+        &self,
+        stream: &mut H2GrpcAdsStream,
+        type_url: &str,
+        resource_names: &[String],
+    ) -> Result<proto_wire::DiscoveryResponse, String> {
+        let req = proto_wire::encode_discovery_request(
+            "",
+            &self.config.node_id,
+            &self.config.namespace,
+            resource_names,
+            type_url,
+            "",
+        );
+        stream.send_message(&req).map_err(|e| e.to_string())?;
+        loop {
+            let raw = stream.recv_message().map_err(|e| e.to_string())?;
+            let resp = proto_wire::decode_discovery_response(&raw)?;
+            if resp.type_url == type_url {
+                let ack = proto_wire::encode_discovery_request(
+                    &resp.version_info,
+                    &self.config.node_id,
+                    &self.config.namespace,
+                    resource_names,
+                    type_url,
+                    &resp.nonce,
+                );
+                let _ = stream.send_message(&ack);
+                return Ok(resp);
+            }
+        }
     }
 }
 
-fn strip_scheme(uri: &str) -> &str {
-    let trimmed = uri.trim();
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(trimmed);
-    without_scheme.split('/').next().unwrap_or(without_scheme)
+fn strip_scheme(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed)
+        .to_string()
 }

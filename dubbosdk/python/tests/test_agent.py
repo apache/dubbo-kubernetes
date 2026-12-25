@@ -14,16 +14,18 @@
 # limitations under the License.
 
 from collections import Counter
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import shutil
+import socket
+import struct
 import subprocess
 import tempfile
 import threading
 import unittest
 
 from dubbo_sdk_agent import BootstrapConfig, CertificateManager, DubboSdkAgent, TripleXdsClient
+from dubbo_sdk_agent import proto_wire
 
 
 class DubboSdkAgentPythonTest(unittest.TestCase):
@@ -108,43 +110,121 @@ class DubboSdkAgentPythonTest(unittest.TestCase):
                 cm.close()
 
     def test_syncs_xds_and_routes_weighted_healthy_endpoints(self) -> None:
-        payload = json.dumps(
-            {
-                "version_info": "v9",
-                "routes": {
-                    "order.shop.svc.cluster.local": [
-                        {
-                            "path_prefix": "/org.apache.dubbo.OrderService/",
-                            "cluster": "outbound|50051||order.shop.svc.cluster.local",
-                            "weight": 100,
-                        }
-                    ]
-                },
-                "endpoints": {
-                    "outbound|50051||order.shop.svc.cluster.local": [
-                        {"host": "10.0.0.1", "port": 50051, "weight": 2, "healthy": True},
-                        {"host": "10.0.0.2", "port": 50051, "weight": 1, "healthy": True},
-                        {"host": "10.0.0.3", "port": 50051, "weight": 5, "healthy": False},
-                    ]
-                },
-            }
-        ).encode("utf-8")
+        cluster_name = "outbound|50051||order.shop.svc.cluster.local"
+        route_name = "50051"
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
-                self.send_response(200)
-                self.send_header("content-type", "application/json")
-                self.end_headers()
-                self.wfile.write(payload)
+        hcm = proto_wire.encode_bytes(3, proto_wire.encode_string(2, route_name))
+        api_listener = proto_wire.encode_bytes(1, proto_wire.encode_any(proto_wire.TYPE_HCM, hcm))
+        listener_msg = proto_wire.encode_string(1, "order.shop.svc.cluster.local:50051") + proto_wire.encode_bytes(
+            19, api_listener
+        )
 
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-                return
+        rmatch = proto_wire.encode_string(1, "/org.apache.dubbo.OrderService/")
+        raction = proto_wire.encode_string(1, cluster_name)
+        rentry = proto_wire.encode_bytes(2, rmatch) + proto_wire.encode_bytes(3, raction)
+        vh = (
+            proto_wire.encode_string(1, "order-vh")
+            + proto_wire.encode_string(2, "order.shop.svc.cluster.local")
+            + proto_wire.encode_bytes(3, rentry)
+        )
+        route_cfg_msg = proto_wire.encode_string(1, route_name) + proto_wire.encode_bytes(2, vh)
 
-        server = HTTPServer(("127.0.0.1", 0), Handler)
-        t = threading.Thread(target=server.serve_forever, daemon=True)
+        cluster_msg = proto_wire.encode_string(1, cluster_name) + proto_wire.encode_bytes(
+            3, proto_wire.encode_string(2, cluster_name)
+        )
+
+        def make_lb_ep(host: str, port: int, weight: int, health: int) -> bytes:
+            sa = proto_wire.encode_string(2, host) + proto_wire.encode_uint32(3, port)
+            ep = proto_wire.encode_bytes(1, proto_wire.encode_bytes(1, sa))
+            return (
+                proto_wire.encode_bytes(1, ep)
+                + proto_wire.encode_uint32(2, health)
+                + proto_wire.encode_bytes(4, proto_wire.encode_uint32(1, weight))
+            )
+
+        locality = (
+            proto_wire.encode_bytes(2, make_lb_ep("10.0.0.1", 50051, 2, 1))
+            + proto_wire.encode_bytes(2, make_lb_ep("10.0.0.2", 50051, 1, 1))
+            + proto_wire.encode_bytes(2, make_lb_ep("10.0.0.3", 50051, 5, 2))
+        )
+        cla_msg = proto_wire.encode_string(1, cluster_name) + proto_wire.encode_bytes(2, locality)
+
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(1)
+        port = srv_sock.getsockname()[1]
+
+        def serve_h2() -> None:
+            conn, _ = srv_sock.accept()
+            conn.settimeout(5.0)
+            try:
+                _ = proto_wire._recv_exact(conn, len(proto_wire.H2_PREFACE))
+                conn.sendall(proto_wire.h2_frame(proto_wire.FRAME_SETTINGS, 0, 0, b""))
+                rx = bytearray()
+                sent: set[str] = set()
+                hdrs_sent = False
+                while True:
+                    try:
+                        hdr = proto_wire._recv_exact(conn, 9)
+                    except EOFError:
+                        break
+                    ln = (hdr[0] << 16) | (hdr[1] << 8) | hdr[2]
+                    ftype, flags = hdr[3], hdr[4]
+                    sid = struct.unpack("!I", hdr[5:9])[0] & 0x7FFFFFFF
+                    payload = proto_wire._recv_exact(conn, ln) if ln > 0 else b""
+                    if ftype == proto_wire.FRAME_DATA and (flags & proto_wire.FLAG_END_STREAM) and ln == 0:
+                        break
+                    if ftype == proto_wire.FRAME_SETTINGS and not (flags & proto_wire.FLAG_ACK):
+                        conn.sendall(proto_wire.h2_frame(proto_wire.FRAME_SETTINGS, proto_wire.FLAG_ACK, 0, b""))
+                    elif ftype == proto_wire.FRAME_HEADERS and not hdrs_sent:
+                        hdrs_sent = True
+                        resp_hdrs = proto_wire.encode_hpack_literal_headers(
+                            [(":status", "200"), ("content-type", "application/grpc")]
+                        )
+                        conn.sendall(proto_wire.h2_frame(proto_wire.FRAME_HEADERS, proto_wire.FLAG_END_HEADERS, sid, resp_hdrs))
+                    elif ftype == proto_wire.FRAME_DATA:
+                        rx.extend(payload)
+                        while len(rx) >= 5:
+                            mlen = struct.unpack("!I", rx[1:5])[0]
+                            if len(rx) < 5 + mlen:
+                                break
+                            msg = bytes(rx[5 : 5 + mlen])
+                            del rx[: 5 + mlen]
+                            text = msg.decode("utf-8", errors="ignore")
+                            out_type = ""
+                            out_res = b""
+                            if proto_wire.TYPE_LISTENER in text and "lds" not in sent:
+                                sent.add("lds")
+                                out_type, out_res = proto_wire.TYPE_LISTENER, listener_msg
+                            elif proto_wire.TYPE_ROUTE in text and "rds" not in sent:
+                                sent.add("rds")
+                                out_type, out_res = proto_wire.TYPE_ROUTE, route_cfg_msg
+                            elif proto_wire.TYPE_CLUSTER in text and "cds" not in sent:
+                                sent.add("cds")
+                                out_type, out_res = proto_wire.TYPE_CLUSTER, cluster_msg
+                            elif proto_wire.TYPE_ENDPOINT in text and "eds" not in sent:
+                                sent.add("eds")
+                                out_type, out_res = proto_wire.TYPE_ENDPOINT, cla_msg
+                            if out_res:
+                                resp = proto_wire.encode_discovery_response(
+                                    version_info="v9",
+                                    type_url=out_type,
+                                    nonce=f"n-{out_type}",
+                                    resources=[(out_type, out_res)],
+                                )
+                                conn.sendall(
+                                    proto_wire.h2_frame(
+                                        proto_wire.FRAME_DATA, 0, sid, proto_wire.frame_grpc_message(resp)
+                                    )
+                                )
+            finally:
+                conn.close()
+                srv_sock.close()
+
+        t = threading.Thread(target=serve_h2, daemon=True)
         t.start()
         try:
-            port = server.server_address[1]
             cfg = BootstrapConfig.load({"XDS_ADDRESS": f"http://127.0.0.1:{port}", "POD_NAMESPACE": "shop"})
             client = TripleXdsClient(cfg, None)
             try:
@@ -164,8 +244,7 @@ class DubboSdkAgentPythonTest(unittest.TestCase):
             finally:
                 client.close()
         finally:
-            server.shutdown()
-            server.server_close()
+            t.join(timeout=2.0)
 
     def test_agent_boots_fail_open_and_detects_dubbo_modules(self) -> None:
         agent = DubboSdkAgent.start_fail_open({"XDS_ADDRESS": "dubbod.dubbo-system.svc:26012"}, start_background_loops=False)

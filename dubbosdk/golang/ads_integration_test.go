@@ -164,4 +164,30 @@ func TestTripleXdsClientSyncsRealDubbodADS(t *testing.T) {
 	if ep.Address() != "10.244.0.18:50051" {
 		t.Fatalf("resolved endpoint = %q, want 10.244.0.18:50051", ep.Address())
 	}
+
+	// Verify continuous WatchADS stream receives snapshot updates.
+	watchCtx, watchCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer watchCancel()
+	watchClient := sdkagent.NewTripleXdsClient(cfg, nil)
+	defer watchClient.Close()
+	gotEp := make(chan string, 4)
+	watchClient.OnSnapshot(func(s *sdkagent.XdsSnapshot) {
+		if e, ok := watchClient.ResolveTarget("order.shop.svc.cluster.local:50051", "/org.apache.dubbo.OrderService/Create"); ok {
+			select {
+			case gotEp <- e.Address():
+			default:
+			}
+		}
+	})
+	go func() {
+		_ = watchClient.WatchADS(watchCtx, "order.shop.svc.cluster.local:50051")
+	}()
+	select {
+	case addr := <-gotEp:
+		if addr != "10.244.0.18:50051" {
+			t.Fatalf("WatchADS resolved = %q, want 10.244.0.18:50051", addr)
+		}
+	case <-watchCtx.Done():
+		t.Fatalf("timed out waiting for WatchADS snapshot")
+	}
 }

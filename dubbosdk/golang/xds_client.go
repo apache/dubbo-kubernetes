@@ -16,45 +16,44 @@
 package sdkagent
 
 import (
-	"bytes"
-	"encoding/json"
+	"context"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
+type RouteRule struct {
+	PathPrefix  string
+	ClusterName string
+	Weight      int
+}
+
 type Endpoint struct {
-	Host    string `json:"host"`
-	Port    int    `json:"port"`
-	Weight  int    `json:"weight"`
-	Healthy bool   `json:"healthy"`
+	Host    string
+	Port    int
+	Weight  int
+	Healthy bool
 }
 
 func (e Endpoint) Address() string {
 	return fmt.Sprintf("%s:%d", e.Host, e.Port)
 }
 
-type RouteRule struct {
-	PathPrefix  string `json:"path_prefix"`
-	ClusterName string `json:"cluster"`
-	Weight      int    `json:"weight"`
-}
-
 type XdsSnapshot struct {
 	Version            string
 	RoutesByDomain     map[string][]RouteRule
 	EndpointsByCluster map[string][]Endpoint
-	cursor             atomic.Uint64
+	mu                 sync.Mutex
+	rr                 map[string]int
 }
 
 func NewEmptySnapshot() *XdsSnapshot {
 	return &XdsSnapshot{
 		RoutesByDomain:     map[string][]RouteRule{},
 		EndpointsByCluster: map[string][]Endpoint{},
+		rr:                 map[string]int{},
 	}
 }
 
@@ -64,63 +63,93 @@ func (s *XdsSnapshot) ResolveCluster(domain, path string) (string, bool) {
 	}
 	rules := s.RoutesByDomain[domain]
 	if len(rules) == 0 {
+		if idx := strings.LastIndex(domain, ":"); idx > 0 {
+			rules = s.RoutesByDomain[domain[:idx]]
+		}
+	}
+	if len(rules) == 0 {
 		rules = s.RoutesByDomain["*"]
 	}
 	if len(rules) == 0 {
 		return "", false
 	}
-	if path == "" {
-		path = "/"
-	}
-	var best *RouteRule
-	for i := range rules {
-		prefix := rules[i].PathPrefix
-		if prefix == "" {
-			prefix = "/"
-		}
-		if strings.HasPrefix(path, prefix) {
-			if best == nil || len(prefix) > len(best.PathPrefix) {
-				r := rules[i]
-				r.PathPrefix = prefix
-				best = &r
-			}
+	var matching []RouteRule
+	for _, r := range rules {
+		if r.PathPrefix == "" || strings.HasPrefix(path, r.PathPrefix) {
+			matching = append(matching, r)
 		}
 	}
-	if best == nil {
+	if len(matching) == 0 {
 		return "", false
 	}
-	return best.ClusterName, true
+	if len(matching) == 1 {
+		return matching[0].ClusterName, true
+	}
+	total := 0
+	for _, r := range matching {
+		w := r.Weight
+		if w <= 0 {
+			w = 1
+		}
+		total += w
+	}
+	s.mu.Lock()
+	if s.rr == nil {
+		s.rr = map[string]int{}
+	}
+	idx := s.rr["route:"+domain] % total
+	s.rr["route:"+domain]++
+	s.mu.Unlock()
+	cursor := 0
+	for _, r := range matching {
+		w := r.Weight
+		if w <= 0 {
+			w = 1
+		}
+		cursor += w
+		if idx < cursor {
+			return r.ClusterName, true
+		}
+	}
+	return matching[0].ClusterName, true
 }
 
 func (s *XdsSnapshot) SelectEndpoint(cluster string) (Endpoint, bool) {
 	if s == nil {
 		return Endpoint{}, false
 	}
-	all := s.EndpointsByCluster[cluster]
-	if len(all) == 0 {
-		return Endpoint{}, false
-	}
-	healthy := make([]Endpoint, 0, len(all))
+	raw := s.EndpointsByCluster[cluster]
+	var healthy []Endpoint
 	totalWeight := 0
-	for _, ep := range all {
-		if ep.Healthy {
-			w := ep.Weight
-			if w <= 0 {
-				w = 1
-			}
-			ep.Weight = w
-			healthy = append(healthy, ep)
-			totalWeight += w
+	for _, ep := range raw {
+		if !ep.Healthy {
+			continue
 		}
+		w := ep.Weight
+		if w <= 0 {
+			w = 1
+		}
+		healthy = append(healthy, ep)
+		totalWeight += w
 	}
 	if len(healthy) == 0 {
 		return Endpoint{}, false
 	}
-	slot := int(s.cursor.Add(1)-1) % totalWeight
-	cumulative := 0
+	s.mu.Lock()
+	if s.rr == nil {
+		s.rr = map[string]int{}
+	}
+	idx := s.rr["ep:"+cluster] % totalWeight
+	s.rr["ep:"+cluster]++
+	s.mu.Unlock()
+	cursor := 0
 	for _, ep := range healthy {
-		cumulative += ep.Weight
-		if slot < cumulative {
+		w := ep.Weight
+		if w <= 0 {
+			w = 1
+		}
+		cursor += w
+		if idx < cursor {
 			return ep, true
 		}
 	}
@@ -128,146 +157,119 @@ func (s *XdsSnapshot) SelectEndpoint(cluster string) (Endpoint, bool) {
 }
 
 type TripleXdsClient struct {
-	config      BootstrapConfig
-	certManager *CertificateManager
-	httpClient  *http.Client
-	snapshot    atomic.Pointer[XdsSnapshot]
-	connected   atomic.Bool
-	stopOnce    sync.Once
-	stopCh      chan struct{}
+	config        BootstrapConfig
+	certManager   *CertificateManager
+	snapshot      atomic.Pointer[XdsSnapshot]
+	connected     atomic.Bool
+	listenerNames []string
+
+	mu        sync.RWMutex
+	listeners []func(*XdsSnapshot)
+
+	stopOnce sync.Once
+	cancel   context.CancelFunc
+	ctx      context.Context
 }
 
 func NewTripleXdsClient(cfg BootstrapConfig, cm *CertificateManager) *TripleXdsClient {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if cfg.TLSEnabled && cm != nil {
-		transport.TLSClientConfig = cm.TLSConfig()
-	}
+	ctx, cancel := context.WithCancel(context.Background())
 	c := &TripleXdsClient{
 		config:      cfg,
 		certManager: cm,
-		httpClient: &http.Client{
-			Transport: transport,
-			Timeout:   5 * time.Second,
-		},
-		stopCh: make(chan struct{}),
+		ctx:         ctx,
+		cancel:      cancel,
 	}
 	c.snapshot.Store(NewEmptySnapshot())
 	return c
 }
 
-func (c *TripleXdsClient) Start(pollInterval time.Duration) {
-	if pollInterval <= 0 {
+// SetListenerNames configures explicit LDS resource names to subscribe to.
+// When empty, wildcard LDS subscription is used.
+func (c *TripleXdsClient) SetListenerNames(names ...string) {
+	c.mu.Lock()
+	c.listenerNames = append([]string(nil), names...)
+	c.mu.Unlock()
+}
+
+// OnSnapshot registers a callback invoked whenever a new XdsSnapshot is published.
+func (c *TripleXdsClient) OnSnapshot(fn func(*XdsSnapshot)) {
+	if fn == nil {
 		return
 	}
-	go func() {
-		c.SyncOnce()
-		ticker := time.NewTicker(pollInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				c.SyncOnce()
-			case <-c.stopCh:
-				return
-			}
-		}
-	}()
+	c.mu.Lock()
+	c.listeners = append(c.listeners, fn)
+	c.mu.Unlock()
 }
 
+// UpdateSnapshot atomically publishes a snapshot and notifies listeners.
+func (c *TripleXdsClient) UpdateSnapshot(snap *XdsSnapshot) {
+	if snap == nil {
+		return
+	}
+	c.snapshot.Store(snap)
+	c.mu.RLock()
+	cbs := make([]func(*XdsSnapshot), len(c.listeners))
+	copy(cbs, c.listeners)
+	c.mu.RUnlock()
+	for _, cb := range cbs {
+		cb(snap)
+	}
+}
+
+// Start runs a background ADS streaming watch loop with bounded exponential backoff.
+func (c *TripleXdsClient) Start(initialBackoff time.Duration) {
+	if initialBackoff <= 0 {
+		initialBackoff = 100 * time.Millisecond
+	}
+	if initialBackoff > 5*time.Second {
+		initialBackoff = 100 * time.Millisecond
+	}
+	go c.runWatchLoop(initialBackoff, 5*time.Second)
+}
+
+func (c *TripleXdsClient) runWatchLoop(minBackoff, maxBackoff time.Duration) {
+	backoff := minBackoff
+	for {
+		if c.ctx.Err() != nil {
+			return
+		}
+		c.mu.RLock()
+		names := append([]string(nil), c.listenerNames...)
+		c.mu.RUnlock()
+
+		err := c.WatchADS(c.ctx, names...)
+		if c.ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			backoff = minBackoff
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-c.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+// SyncOnce executes a single synchronous ADS discovery roundtrip against dubbod.
 func (c *TripleXdsClient) SyncOnce() bool {
-	url := buildDiscoveryURL(c.config.XDSServerURI, c.config.TLSEnabled)
-	reqPayload, _ := json.Marshal(map[string]string{
-		"node_id":      c.config.NodeID,
-		"generator":    "triple",
-		"version_info": c.Snapshot().Version,
-	})
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(reqPayload))
-	if err != nil {
-		c.connected.Store(false)
-		return false
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Dubbo-Node-ID", c.config.NodeID)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		c.connected.Store(false)
-		return false
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		c.connected.Store(false)
-		return false
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err == nil && len(bytes.TrimSpace(body)) > 0 {
-		_ = c.ApplyDiscoveryResponseJSON(body)
-	}
-	c.connected.Store(true)
-	return true
-}
-
-func (c *TripleXdsClient) ApplyDiscoveryResponseJSON(raw []byte) error {
-	var parsed struct {
-		VersionInfo string                 `json:"version_info"`
-		Routes      map[string][]RouteRule `json:"routes"`
-		Endpoints   map[string][]struct {
-			Host    string `json:"host"`
-			Port    int    `json:"port"`
-			Weight  int    `json:"weight"`
-			Healthy *bool  `json:"healthy"`
-		} `json:"endpoints"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return err
-	}
-	next := &XdsSnapshot{
-		Version:            parsed.VersionInfo,
-		RoutesByDomain:     map[string][]RouteRule{},
-		EndpointsByCluster: map[string][]Endpoint{},
-	}
-	for domain, rules := range parsed.Routes {
-		for _, r := range rules {
-			if strings.TrimSpace(r.ClusterName) == "" {
-				continue
-			}
-			if r.PathPrefix == "" {
-				r.PathPrefix = "/"
-			}
-			if r.Weight <= 0 {
-				r.Weight = 100
-			}
-			next.RoutesByDomain[domain] = append(next.RoutesByDomain[domain], r)
-		}
-	}
-	for cluster, eps := range parsed.Endpoints {
-		for _, ep := range eps {
-			if strings.TrimSpace(ep.Host) == "" || ep.Port <= 0 {
-				continue
-			}
-			healthy := true
-			if ep.Healthy != nil {
-				healthy = *ep.Healthy
-			}
-			weight := ep.Weight
-			if weight <= 0 {
-				weight = 1
-			}
-			next.EndpointsByCluster[cluster] = append(next.EndpointsByCluster[cluster], Endpoint{
-				Host:    ep.Host,
-				Port:    ep.Port,
-				Weight:  weight,
-				Healthy: healthy,
-			})
-		}
-	}
-	c.snapshot.Store(next)
-	return nil
+	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+	defer cancel()
+	c.mu.RLock()
+	names := append([]string(nil), c.listenerNames...)
+	c.mu.RUnlock()
+	return c.SyncADSOnce(ctx, names...) == nil
 }
 
 func (c *TripleXdsClient) ResolveTarget(domain, path string) (Endpoint, bool) {
-	snap := c.Snapshot()
+	snap := c.snapshot.Load()
 	cluster, ok := snap.ResolveCluster(domain, path)
 	if !ok {
 		return Endpoint{}, false
@@ -285,21 +287,7 @@ func (c *TripleXdsClient) Connected() bool {
 
 func (c *TripleXdsClient) Close() {
 	c.stopOnce.Do(func() {
-		close(c.stopCh)
+		c.cancel()
+		c.connected.Store(false)
 	})
-}
-
-func buildDiscoveryURL(rawURI string, tlsEnabled bool) string {
-	trimmed := strings.TrimSpace(rawURI)
-	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
-		if strings.HasSuffix(trimmed, "/v3/discovery:triple") {
-			return trimmed
-		}
-		return trimmed + "/v3/discovery:triple"
-	}
-	scheme := "http://"
-	if tlsEnabled {
-		scheme = "https://"
-	}
-	return scheme + trimmed + "/v3/discovery:triple"
 }

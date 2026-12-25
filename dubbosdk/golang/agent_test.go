@@ -23,8 +23,6 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -103,30 +101,10 @@ func TestCertificateManagerHotReload(t *testing.T) {
 	}
 }
 
-func TestTripleXdsClientSyncAndWeightedRouting(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-  "version_info": "v12",
-  "routes": {
-    "order.shop.svc.cluster.local": [
-      {"path_prefix": "/org.apache.dubbo.OrderService/", "cluster": "outbound|50051||order.shop.svc.cluster.local", "weight": 100}
-    ]
-  },
-  "endpoints": {
-    "outbound|50051||order.shop.svc.cluster.local": [
-      {"host": "10.0.0.1", "port": 50051, "weight": 2, "healthy": true},
-      {"host": "10.0.0.2", "port": 50051, "weight": 1, "healthy": true},
-      {"host": "10.0.0.3", "port": 50051, "weight": 5, "healthy": false}
-    ]
-  }
-}`))
-	}))
-	defer srv.Close()
-
+func TestTripleXdsClientWeightedRouting(t *testing.T) {
 	agent := StartFailOpen(func(k string) string {
 		if k == "XDS_ADDRESS" {
-			return srv.URL
+			return "dubbod.dubbo-system.svc:26012"
 		}
 		return ""
 	}, false)
@@ -135,9 +113,21 @@ func TestTripleXdsClientSyncAndWeightedRouting(t *testing.T) {
 	}
 	defer agent.Close()
 
-	if !agent.XDSClient.SyncOnce() || !agent.XDSClient.Connected() {
-		t.Fatalf("expected successful xDS sync")
-	}
+	agent.XDSClient.UpdateSnapshot(&XdsSnapshot{
+		Version: "v12",
+		RoutesByDomain: map[string][]RouteRule{
+			"order.shop.svc.cluster.local": {
+				{PathPrefix: "/org.apache.dubbo.OrderService/", ClusterName: "outbound|50051||order.shop.svc.cluster.local", Weight: 100},
+			},
+		},
+		EndpointsByCluster: map[string][]Endpoint{
+			"outbound|50051||order.shop.svc.cluster.local": {
+				{Host: "10.0.0.1", Port: 50051, Weight: 2, Healthy: true},
+				{Host: "10.0.0.2", Port: 50051, Weight: 1, Healthy: true},
+				{Host: "10.0.0.3", Port: 50051, Weight: 5, Healthy: false},
+			},
+		},
+	})
 	if agent.XDSClient.Snapshot().Version != "v12" {
 		t.Fatalf("version = %q, want v12", agent.XDSClient.Snapshot().Version)
 	}

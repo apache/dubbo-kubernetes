@@ -15,208 +15,310 @@
 
 'use strict';
 
-const http = require('node:http');
-const https = require('node:https');
+const http2 = require('node:http2');
+const {
+  ADS_PATH,
+  TYPE_LISTENER,
+  TYPE_ROUTE,
+  TYPE_CLUSTER,
+  TYPE_ENDPOINT,
+  encodeDiscoveryRequest,
+  decodeDiscoveryResponse,
+  decodeListener,
+  decodeRouteConfiguration,
+  decodeCluster,
+  decodeClusterLoadAssignment,
+  frameGrpcMessage,
+  GrpcFrameDecoder,
+} = require('./proto_wire');
 
 class XdsSnapshot {
   constructor(version = '', routesByDomain = {}, endpointsByCluster = {}) {
     this.version = version;
     this.routesByDomain = routesByDomain;
     this.endpointsByCluster = endpointsByCluster;
-    this._cursor = 0;
+    this._rr = new Map();
   }
 
-  resolveCluster(domain, path = '/') {
-    const rules = this.routesByDomain[domain] || this.routesByDomain['*'];
-    if (!Array.isArray(rules) || rules.length === 0) {
-      return null;
+  resolveCluster(domain, reqPath = '/') {
+    let rules = this.routesByDomain[domain];
+    if ((!rules || rules.length === 0) && domain && domain.includes(':')) {
+      rules = this.routesByDomain[domain.slice(0, domain.lastIndexOf(':'))];
     }
-    const normalized = path || '/';
-    let best = null;
-    for (const rule of rules) {
-      const prefix = rule.pathPrefix || '/';
-      if (normalized.startsWith(prefix)) {
-        if (!best || prefix.length > (best.pathPrefix || '/').length) {
-          best = rule;
-        }
-      }
+    if (!rules || rules.length === 0) {
+      rules = this.routesByDomain['*'] || [];
     }
-    return best ? best.clusterName : null;
+    const matching = rules.filter((r) => !r.pathPrefix || reqPath.startsWith(r.pathPrefix));
+    if (matching.length === 0) return null;
+    if (matching.length === 1) return matching[0].clusterName;
+
+    const total = matching.reduce((acc, r) => acc + Math.max(1, r.weight || 1), 0);
+    const key = `route:${domain}`;
+    const counter = this._rr.get(key) || 0;
+    this._rr.set(key, counter + 1);
+    const idx = counter % total;
+    let cursor = 0;
+    for (const r of matching) {
+      cursor += Math.max(1, r.weight || 1);
+      if (idx < cursor) return r.clusterName;
+    }
+    return matching[0].clusterName;
   }
 
   selectEndpoint(clusterName) {
-    const all = this.endpointsByCluster[clusterName];
-    if (!Array.isArray(all) || all.length === 0) {
-      return null;
-    }
-    const healthy = all.filter((ep) => ep.healthy !== false);
-    if (healthy.length === 0) {
-      return null;
-    }
-    let totalWeight = 0;
+    const raw = this.endpointsByCluster[clusterName] || [];
+    const healthy = raw.filter((ep) => ep.healthy !== false);
+    if (healthy.length === 0) return null;
+    const total = healthy.reduce((acc, ep) => acc + Math.max(1, ep.weight || 1), 0);
+    const key = `ep:${clusterName}`;
+    const counter = this._rr.get(key) || 0;
+    this._rr.set(key, counter + 1);
+    const idx = counter % total;
+    let cursor = 0;
     for (const ep of healthy) {
-      totalWeight += Math.max(1, Number(ep.weight) || 1);
-    }
-    const slot = this._cursor++ % totalWeight;
-    let cumulative = 0;
-    for (const ep of healthy) {
-      cumulative += Math.max(1, Number(ep.weight) || 1);
-      if (slot < cumulative) {
-        return ep;
+      cursor += Math.max(1, ep.weight || 1);
+      if (idx < cursor) {
+        return { ...ep, address: `${ep.host}:${ep.port}` };
       }
     }
-    return healthy[0];
+    const first = healthy[0];
+    return { ...first, address: `${first.host}:${first.port}` };
   }
 }
 
 class TripleXdsClient {
-  constructor(config, certManager = null) {
+  constructor(config, certManager) {
     this.config = config;
-    this.certManager = certManager;
+    this.certManager = certManager || null;
     this.snapshot = new XdsSnapshot();
     this.connected = false;
-    this.timer = null;
+    this.listenerNames = [];
+    this._closed = false;
+    this._retryTimer = null;
+    this._activeSession = null;
   }
 
-  start(pollIntervalMs = 15000) {
-    if (pollIntervalMs <= 0 || this.timer) {
-      return;
-    }
-    this.syncOnce().catch(() => {});
-    this.timer = setInterval(() => {
-      this.syncOnce().catch(() => {});
-    }, pollIntervalMs);
-    this.timer.unref();
+  setListenerNames(names) {
+    this.listenerNames = Array.isArray(names) ? [...names] : [];
   }
 
-  async syncOnce() {
-    const url = buildDiscoveryUrl(this.config.xdsServerUri, this.config.tlsEnabled);
-    const payload = JSON.stringify({
-      node_id: this.config.nodeId,
-      generator: 'triple',
-      version_info: this.snapshot.version,
-    });
+  updateSnapshot(snapshot) {
+    this.snapshot = snapshot;
+  }
 
-    const isHttps = url.protocol === 'https:';
-    const transport = isHttps ? https : http;
-    const reqOpts = {
-      method: 'POST',
-      hostname: url.hostname,
-      port: url.port || (isHttps ? 443 : 80),
-      path: url.pathname + url.search,
-      timeout: 5000,
-      headers: {
-        'content-type': 'application/json',
-        'content-length': Buffer.byteLength(payload),
-        'x-dubbo-node-id': this.config.nodeId,
-      },
+  start(initialBackoffMs = 100) {
+    if (this._closed) return;
+    const minBackoff = Math.min(Math.max(50, initialBackoffMs), 5000);
+    let backoff = minBackoff;
+    const loop = async () => {
+      if (this._closed) return;
+      const ok = await this.syncOnce();
+      if (this._closed) return;
+      backoff = ok ? 5000 : Math.min(backoff * 2, 5000);
+      this._retryTimer = setTimeout(loop, backoff);
+      this._retryTimer.unref();
     };
-    if (isHttps && this.certManager) {
+    loop();
+  }
+
+  async syncOnce(timeoutMs = 5000) {
+    const targetUrl = buildAdsOrigin(this.config.xdsServerUri, this.config.tlsEnabled);
+    const connectOpts = {};
+    if (targetUrl.startsWith('https://') && this.certManager) {
       const tlsOpts = this.certManager.getTlsOptions();
-      reqOpts.cert = tlsOpts.cert;
-      reqOpts.key = tlsOpts.key;
-      reqOpts.ca = tlsOpts.ca;
+      if (tlsOpts) {
+        connectOpts.ca = tlsOpts.ca;
+        connectOpts.cert = tlsOpts.cert;
+        connectOpts.key = tlsOpts.key;
+        connectOpts.rejectUnauthorized = true;
+      }
     }
 
     return new Promise((resolve) => {
-      const req = transport.request(reqOpts, (res) => {
-        const chunks = [];
-        res.on('data', (c) => chunks.push(c));
-        res.on('end', () => {
-          if (res.statusCode >= 200 && res.statusCode < 300) {
-            this.connected = true;
-            const body = Buffer.concat(chunks).toString('utf8').trim();
-            if (body) {
-              try {
-                this.applyDiscoveryResponseJson(body);
-              } catch {
-                // Retain last valid snapshot.
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          session.destroy();
+        } catch (_) {}
+        if (this._activeSession === session) {
+          this._activeSession = null;
+        }
+        this.connected = ok;
+        resolve(ok);
+      };
+
+      const session = http2.connect(targetUrl, connectOpts);
+      this._activeSession = session;
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      timer.unref();
+
+      session.on('error', () => finish(false));
+
+      const stream = session.request({
+        ':method': 'POST',
+        ':path': ADS_PATH,
+        'content-type': 'application/grpc',
+        te: 'trailers',
+      });
+      stream.on('error', () => finish(false));
+
+      const decoder = new GrpcFrameDecoder();
+      const routesByDomain = {};
+      const endpointsByCluster = {};
+      const rdsNames = new Set();
+      const edsNames = new Set();
+      let lastVersion = this.snapshot.version;
+      let stage = 'lds';
+
+      const sendReq = (typeUrl, resourceNames, versionInfo = '', responseNonce = '', errorMessage = '') => {
+        const msg = encodeDiscoveryRequest({
+          versionInfo,
+          nodeId: this.config.nodeId,
+          namespace: this.config.namespace,
+          resourceNames,
+          typeUrl,
+          responseNonce,
+          errorMessage,
+        });
+        stream.write(frameGrpcMessage(msg));
+      };
+
+      const finishSnapshot = () => {
+        this.snapshot = new XdsSnapshot(lastVersion, routesByDomain, endpointsByCluster);
+        try {
+          stream.end();
+        } catch (_) {}
+        finish(true);
+      };
+
+      const requestNextAfterRoutes = () => {
+        const clusters = new Set();
+        for (const rules of Object.values(routesByDomain)) {
+          for (const r of rules) {
+            if (r.clusterName) clusters.add(r.clusterName);
+          }
+        }
+        if (clusters.size > 0) {
+          stage = 'cds';
+          sendReq(TYPE_CLUSTER, Array.from(clusters).sort());
+        } else {
+          finishSnapshot();
+        }
+      };
+
+      stream.on('data', (chunk) => {
+        const frames = decoder.push(chunk);
+        for (const frame of frames) {
+          let resp;
+          try {
+            resp = decodeDiscoveryResponse(frame);
+          } catch (err) {
+            sendReq(TYPE_LISTENER, this.listenerNames, lastVersion, '', err.message);
+            continue;
+          }
+          if (resp.versionInfo) lastVersion = resp.versionInfo;
+
+          if (resp.typeUrl === TYPE_LISTENER) {
+            for (const res of resp.resources) {
+              const l = decodeListener(res.value);
+              for (const rds of l.rdsNames) rdsNames.add(rds);
+              for (const inlineMap of l.inlineRoutes) {
+                for (const [d, rules] of Object.entries(inlineMap)) {
+                  routesByDomain[d] = (routesByDomain[d] || []).concat(rules);
+                }
               }
             }
-            resolve(true);
-            return;
+            sendReq(TYPE_LISTENER, this.listenerNames, resp.versionInfo, resp.nonce);
+            if (stage === 'lds') {
+              if (rdsNames.size > 0) {
+                stage = 'rds';
+                sendReq(TYPE_ROUTE, Array.from(rdsNames).sort());
+              } else {
+                requestNextAfterRoutes();
+              }
+            }
+          } else if (resp.typeUrl === TYPE_ROUTE) {
+            for (const res of resp.resources) {
+              const map = decodeRouteConfiguration(res.value);
+              for (const [d, rules] of Object.entries(map)) {
+                routesByDomain[d] = (routesByDomain[d] || []).concat(rules);
+              }
+            }
+            sendReq(TYPE_ROUTE, Array.from(rdsNames).sort(), resp.versionInfo, resp.nonce);
+            if (stage === 'rds') {
+              requestNextAfterRoutes();
+            }
+          } else if (resp.typeUrl === TYPE_CLUSTER) {
+            for (const res of resp.resources) {
+              const cl = decodeCluster(res.value);
+              if (cl.edsServiceName) edsNames.add(cl.edsServiceName);
+            }
+            sendReq(TYPE_CLUSTER, Array.from(edsNames).sort(), resp.versionInfo, resp.nonce);
+            if (stage === 'cds') {
+              if (edsNames.size > 0) {
+                stage = 'eds';
+                sendReq(TYPE_ENDPOINT, Array.from(edsNames).sort());
+              } else {
+                finishSnapshot();
+              }
+            }
+          } else if (resp.typeUrl === TYPE_ENDPOINT) {
+            for (const res of resp.resources) {
+              const cla = decodeClusterLoadAssignment(res.value);
+              if (cla.clusterName) {
+                endpointsByCluster[cla.clusterName] = cla.endpoints;
+              }
+            }
+            sendReq(TYPE_ENDPOINT, Array.from(edsNames).sort(), resp.versionInfo, resp.nonce);
+            if (stage === 'eds') {
+              finishSnapshot();
+            }
+          } else {
+            sendReq(resp.typeUrl, [], lastVersion, resp.nonce, `unsupported type_url ${resp.typeUrl}`);
           }
-          this.connected = false;
-          resolve(false);
-        });
+        }
       });
-      req.on('timeout', () => {
-        req.destroy();
-        this.connected = false;
-        resolve(false);
+
+      stream.on('end', () => {
+        if (!settled) finish(false);
       });
-      req.on('error', () => {
-        this.connected = false;
-        resolve(false);
-      });
-      req.write(payload);
-      req.end();
+
+      sendReq(TYPE_LISTENER, this.listenerNames);
     });
   }
 
-  applyDiscoveryResponseJson(jsonStr) {
-    const raw = JSON.parse(jsonStr);
-    const version = typeof raw.version_info === 'string' ? raw.version_info : this.snapshot.version;
-    const routes = {};
-    if (raw.routes && typeof raw.routes === 'object') {
-      for (const [domain, rules] of Object.entries(raw.routes)) {
-        if (!Array.isArray(rules)) continue;
-        routes[domain] = rules
-          .filter((r) => r && typeof r.cluster === 'string' && r.cluster.trim() !== '')
-          .map((r) => ({
-            pathPrefix: typeof r.path_prefix === 'string' ? r.path_prefix : '/',
-            clusterName: r.cluster,
-            weight: Number(r.weight) || 100,
-          }));
-      }
-    }
-    const endpoints = {};
-    if (raw.endpoints && typeof raw.endpoints === 'object') {
-      for (const [cluster, eps] of Object.entries(raw.endpoints)) {
-        if (!Array.isArray(eps)) continue;
-        endpoints[cluster] = eps
-          .filter((ep) => ep && typeof ep.host === 'string' && Number(ep.port) > 0)
-          .map((ep) => ({
-            host: ep.host,
-            port: Number(ep.port),
-            weight: Number(ep.weight) || 1,
-            healthy: ep.healthy !== false,
-            address: `${ep.host}:${Number(ep.port)}`,
-          }));
-      }
-    }
-    this.snapshot = new XdsSnapshot(version, routes, endpoints);
-  }
-
-  updateSnapshot(next) {
-    if (next) {
-      this.snapshot = next;
-    }
-  }
-
-  resolveTarget(serviceDomain, path = '/') {
-    const cluster = this.snapshot.resolveCluster(serviceDomain, path);
-    if (!cluster) {
-      return null;
-    }
+  resolveTarget(domain, reqPath = '/') {
+    const cluster = this.snapshot.resolveCluster(domain, reqPath);
+    if (!cluster) return null;
     return this.snapshot.selectEndpoint(cluster);
   }
 
   close() {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
+    this._closed = true;
+    if (this._retryTimer) {
+      clearTimeout(this._retryTimer);
+      this._retryTimer = null;
     }
+    if (this._activeSession) {
+      try {
+        this._activeSession.close();
+      } catch (_) {}
+      this._activeSession = null;
+    }
+    this.connected = false;
   }
 }
 
-function buildDiscoveryUrl(rawServerUri, tlsEnabled) {
-  const trimmed = rawServerUri.trim();
+function buildAdsOrigin(rawUri, tlsEnabled) {
+  const trimmed = String(rawUri || '').trim().replace(/\/+$/, '');
   if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
-    return new URL(trimmed.endsWith('/v3/discovery:triple') ? trimmed : `${trimmed}/v3/discovery:triple`);
+    return trimmed;
   }
   const scheme = tlsEnabled ? 'https://' : 'http://';
-  return new URL(`${scheme}${trimmed}/v3/discovery:triple`);
+  return `${scheme}${trimmed}`;
 }
 
-module.exports = { XdsSnapshot, TripleXdsClient, buildDiscoveryUrl };
+module.exports = { XdsSnapshot, TripleXdsClient, buildAdsOrigin };
