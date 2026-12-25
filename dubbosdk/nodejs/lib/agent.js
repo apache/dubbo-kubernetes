@@ -19,12 +19,14 @@ const fs = require('node:fs');
 const { loadBootstrapConfig } = require('./bootstrap');
 const { CertificateManager } = require('./cert_manager');
 const { TripleXdsClient } = require('./xds_client');
+const { SdkDetector } = require('./sdk_detector');
 
 class DubboSdkAgent {
-  constructor(config, certManager, xdsClient) {
+  constructor(config, certManager, xdsClient, sdkDetector) {
     this.config = config;
     this.certManager = certManager;
     this.xdsClient = xdsClient;
+    this.sdkDetector = sdkDetector || new SdkDetector();
   }
 
   static startFailOpen(env = process.env, startBackgroundLoops = true) {
@@ -32,6 +34,8 @@ class DubboSdkAgent {
       const config = loadBootstrapConfig(env);
       const certManager = loadCertManagerIfPresent(config);
       const xdsClient = new TripleXdsClient(config, certManager);
+      const sdkDetector = new SdkDetector();
+      sdkDetector.install();
 
       if (startBackgroundLoops) {
         if (certManager) {
@@ -40,7 +44,7 @@ class DubboSdkAgent {
         xdsClient.start(15000);
       }
 
-      const agent = new DubboSdkAgent(config, certManager, xdsClient);
+      const agent = new DubboSdkAgent(config, certManager, xdsClient, sdkDetector);
       globalThis.__DUBBO_SDK_AGENT__ = agent;
       return agent;
     } catch (err) {
@@ -57,7 +61,18 @@ class DubboSdkAgent {
     return this.certManager ? this.certManager.getTlsOptions() : null;
   }
 
+  getObservedModules() {
+    return this.sdkDetector ? this.sdkDetector.getObservedModules() : [];
+  }
+
+  getDetectedCapabilities() {
+    return this.sdkDetector ? this.sdkDetector.getDetectedCapabilities() : [];
+  }
+
   close() {
+    if (this.sdkDetector) {
+      this.sdkDetector.uninstall();
+    }
     this.xdsClient.close();
     if (this.certManager) {
       this.certManager.close();

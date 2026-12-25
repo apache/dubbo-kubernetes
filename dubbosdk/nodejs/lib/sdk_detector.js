@@ -1,0 +1,98 @@
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements.  See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License.  You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+'use strict';
+
+const Module = require('node:module');
+
+const TARGET_CAPABILITIES = [
+  ['@apachedubbo/dubbo/protocol-triple', 'dubbo-js-triple'],
+  ['@apachedubbo/dubbo-node', 'dubbo-js-node'],
+  ['@apachedubbo/dubbo-express', 'dubbo-js-express'],
+  ['@apachedubbo/dubbo-fastify', 'dubbo-js-fastify'],
+  ['@apachedubbo/dubbo-next', 'dubbo-js-next'],
+  ['@apachedubbo/dubbo-web', 'dubbo-js-web'],
+  ['@apachedubbo/dubbo', 'dubbo-js-core'],
+];
+
+function classifyTarget(request) {
+  if (typeof request !== 'string' || !request) {
+    return null;
+  }
+  const normalized = request.replace(/\\/g, '/');
+  for (const [prefix, capability] of TARGET_CAPABILITIES) {
+    if (normalized === prefix || normalized.startsWith(`${prefix}/`)) {
+      return capability;
+    }
+  }
+  return null;
+}
+
+class SdkDetector {
+  constructor() {
+    this.observedModules = new Set();
+    this.detectedCapabilities = new Set();
+    this._originalLoad = null;
+    this._installed = false;
+  }
+
+  observe(request) {
+    const capability = classifyTarget(request);
+    if (!capability) {
+      return null;
+    }
+    this.observedModules.add(request);
+    this.detectedCapabilities.add(capability);
+    return capability;
+  }
+
+  install() {
+    if (this._installed) {
+      return;
+    }
+    const self = this;
+    this._originalLoad = Module._load;
+    Module._load = function dubboSdkDetectorLoad(request, parent, isMain) {
+      try {
+        self.observe(request);
+      } catch (_) {
+        // Fail-open observation only.
+      }
+      return self._originalLoad.apply(this, arguments);
+    };
+    this._installed = true;
+  }
+
+  uninstall() {
+    if (!this._installed) {
+      return;
+    }
+    if (this._originalLoad) {
+      Module._load = this._originalLoad;
+      this._originalLoad = null;
+    }
+    this._installed = false;
+  }
+
+  getObservedModules() {
+    return Array.from(this.observedModules);
+  }
+
+  getDetectedCapabilities() {
+    return Array.from(this.detectedCapabilities);
+  }
+}
+
+module.exports = { SdkDetector, classifyTarget };

@@ -49,8 +49,6 @@ const (
 	SDKAgentPythonSitePath  = SDKAgentMountPath
 
 	DefaultSDKAgentImage = "dubml/dubbo-sdk-agent:latest"
-
-	CNIRedirectionAnnotation = "cni.dubbo.apache.org/redirection"
 )
 
 type SDKAgentConfig struct {
@@ -216,15 +214,6 @@ func applySDKAgentInjection(pod *corev1.Pod, req InjectionParameters) error {
 	if pod.Annotations == nil {
 		pod.Annotations = map[string]string{}
 	}
-	// Pure proxyless sdk-agent workloads bypass node-level CNI redirection unless
-	// explicitly requested on the original Pod.
-	userSetCNI := false
-	if req.pod != nil && req.pod.Annotations != nil {
-		_, userSetCNI = req.pod.Annotations[CNIRedirectionAnnotation]
-	}
-	if !userSetCNI {
-		pod.Annotations[CNIRedirectionAnnotation] = "disabled"
-	}
 
 	if statusJSON, err := json.Marshal(status); err == nil {
 		pod.Annotations[SDKAgentStatusAnnotation] = string(statusJSON)
@@ -293,6 +282,11 @@ func injectRuntimeStartupEnv(container *corev1.Container, runtime, extraOpts str
 			flag = flag + "=" + extraOpts
 		}
 		prependOrAppendEnvFlag(container, "JAVA_TOOL_OPTIONS", flag, " ")
+		// Apache Dubbo 3.3+ dubbo-xds Bootstrapper reads GRPC_XDS_BOOTSTRAP directly.
+		container.Env = ensureEnvVar(container.Env, corev1.EnvVar{
+			Name:  "GRPC_XDS_BOOTSTRAP",
+			Value: InherentTripleBootstrapPath,
+		})
 	case SDKAgentRuntimeNodeJS:
 		flag := "--require " + SDKAgentNodePreloadPath
 		if extraOpts != "" {

@@ -56,9 +56,19 @@ func TestGenerateBootstrapUsesTLSForDirectDiscovery(t *testing.T) {
 		t.Fatalf("keepalive permit_without_stream = false, want true")
 	}
 
-	cfg, ok := bootstrap.XDSServers[0].ChannelCreds[0].Config.(FileWatcherCertProviderConfig)
+	if bootstrap.XDSServers[0].ChannelCreds[0].Config != nil {
+		t.Fatalf("channel_creds config = %#v, want nil (credentials must live under certificate_providers.default)", bootstrap.XDSServers[0].ChannelCreds[0].Config)
+	}
+	provider, ok := bootstrap.CertProviders["default"]
 	if !ok {
-		t.Fatalf("tls config type = %T, want FileWatcherCertProviderConfig", bootstrap.XDSServers[0].ChannelCreds[0].Config)
+		t.Fatalf("certificate_providers[default] missing")
+	}
+	if got, want := provider.PluginName, FileWatcherCertProviderName; got != want {
+		t.Fatalf("certificate_providers[default].plugin_name = %q, want %q", got, want)
+	}
+	cfg, ok := provider.Config.(FileWatcherCertProviderConfig)
+	if !ok {
+		t.Fatalf("tls config type = %T, want FileWatcherCertProviderConfig", provider.Config)
 	}
 	if got, want := cfg.CACertificateFile, "/etc/dubbo/proxy/root-cert.pem"; got != want {
 		t.Fatalf("ca_certificate_file = %q, want %q", got, want)

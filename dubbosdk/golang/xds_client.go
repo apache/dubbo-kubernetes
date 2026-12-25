@@ -129,6 +129,7 @@ func (s *XdsSnapshot) SelectEndpoint(cluster string) (Endpoint, bool) {
 
 type TripleXdsClient struct {
 	config      BootstrapConfig
+	certManager *CertificateManager
 	httpClient  *http.Client
 	snapshot    atomic.Pointer[XdsSnapshot]
 	connected   atomic.Bool
@@ -142,7 +143,8 @@ func NewTripleXdsClient(cfg BootstrapConfig, cm *CertificateManager) *TripleXdsC
 		transport.TLSClientConfig = cm.TLSConfig()
 	}
 	c := &TripleXdsClient{
-		config: cfg,
+		config:      cfg,
+		certManager: cm,
 		httpClient: &http.Client{
 			Transport: transport,
 			Timeout:   5 * time.Second,

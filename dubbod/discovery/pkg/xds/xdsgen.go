@@ -17,7 +17,6 @@
 package xds
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -29,7 +28,6 @@ import (
 	"github.com/apache/dubbo-kubernetes/pkg/config/host"
 	"github.com/apache/dubbo-kubernetes/pkg/env"
 	"github.com/apache/dubbo-kubernetes/pkg/lazy"
-	"github.com/apache/dubbo-kubernetes/pkg/tracing"
 	"github.com/apache/dubbo-kubernetes/pkg/util/sets"
 	dubboversion "github.com/apache/dubbo-kubernetes/pkg/version"
 	"github.com/apache/dubbo-kubernetes/pkg/xds"
@@ -69,24 +67,7 @@ func xdsNeedsPush(req *model.PushRequest, _ *model.Proxy) (needsPush, definitive
 	return false, false
 }
 
-func (s *DiscoveryServer) pushXds(con *Connection, w *model.WatchedResource, req *model.PushRequest) (pushErr error) {
-	_, span := tracing.StartSpan(context.Background(), "xds.push")
-	if w != nil {
-		span.SetAttribute("xds.type_url", w.TypeUrl)
-	}
-	if con != nil && con.proxy != nil {
-		span.SetAttribute("xds.proxy_id", con.proxy.ID)
-	}
-	if req != nil {
-		span.SetAttribute("xds.full", strconv.FormatBool(req.Full))
-	}
-	defer func() {
-		if pushErr != nil {
-			span.RecordError(pushErr)
-		}
-		span.End()
-	}()
-
+func (s *DiscoveryServer) pushXds(con *Connection, w *model.WatchedResource, req *model.PushRequest) error {
 	if err := s.authorizeConnection(con); err != nil {
 		return err
 	}

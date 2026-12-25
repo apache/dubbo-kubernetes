@@ -19,22 +19,31 @@ package org.apache.dubbo.sdk.agent.instrument;
 import java.lang.instrument.ClassFileTransformer;
 import java.security.ProtectionDomain;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Fail-open ClassFileTransformer identifying Dubbo Triple and gRPC invocation
- * classes loaded in the target JVM so runtime hooks can attach cleanly.
+ * Fail-open ClassFileTransformer identifying Apache Dubbo Triple, Dubbo 3.3+ xDS,
+ * HTTP/1.2 transport, and gRPC xDS classes loaded in the target JVM.
  */
 public final class TripleInstrumentationTransformer implements ClassFileTransformer {
 
-    private static final String[] TARGET_PREFIXES = {
-            "org/apache/dubbo/rpc/protocol/tri/",
-            "org/apache/dubbo/registry/xds/",
-            "io/grpc/xds/"
-    };
+    private static final Map<String, String> TARGET_CAPABILITIES = createTargetCapabilities();
 
     private final Set<String> observedTargetClasses = ConcurrentHashMap.newKeySet();
+    private final Set<String> detectedCapabilities = ConcurrentHashMap.newKeySet();
+
+    private static Map<String, String> createTargetCapabilities() {
+        Map<String, String> map = new LinkedHashMap<>();
+        map.put("org/apache/dubbo/rpc/protocol/tri/", "dubbo-triple");
+        map.put("org/apache/dubbo/xds/", "dubbo-xds");
+        map.put("org/apache/dubbo/remoting/http12/", "dubbo-http12");
+        map.put("org/apache/dubbo/registry/xds/", "dubbo-legacy-xds");
+        map.put("io/grpc/xds/", "grpc-xds");
+        return Collections.unmodifiableMap(map);
+    }
 
     @Override
     public byte[] transform(
@@ -43,23 +52,38 @@ public final class TripleInstrumentationTransformer implements ClassFileTransfor
             Class<?> classBeingRedefined,
             ProtectionDomain protectionDomain,
             byte[] classfileBuffer) {
-        if (className != null && matchesTarget(className)) {
-            observedTargetClasses.add(className);
+        if (className != null) {
+            String capability = classifyTarget(className);
+            if (capability != null) {
+                observedTargetClasses.add(className);
+                detectedCapabilities.add(capability);
+            }
         }
         // Fail-open pass-through unless bytecode rewriting is explicitly enabled.
         return null;
     }
 
-    public static boolean matchesTarget(String internalClassName) {
-        for (String prefix : TARGET_PREFIXES) {
-            if (internalClassName.startsWith(prefix)) {
-                return true;
+    public static String classifyTarget(String internalClassName) {
+        if (internalClassName == null) {
+            return null;
+        }
+        for (Map.Entry<String, String> entry : TARGET_CAPABILITIES.entrySet()) {
+            if (internalClassName.startsWith(entry.getKey())) {
+                return entry.getValue();
             }
         }
-        return false;
+        return null;
+    }
+
+    public static boolean matchesTarget(String internalClassName) {
+        return classifyTarget(internalClassName) != null;
     }
 
     public Set<String> getObservedTargetClasses() {
         return Collections.unmodifiableSet(observedTargetClasses);
+    }
+
+    public Set<String> getDetectedCapabilities() {
+        return Collections.unmodifiableSet(detectedCapabilities);
     }
 }

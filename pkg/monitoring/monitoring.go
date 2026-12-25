@@ -17,7 +17,6 @@
 package monitoring
 
 import (
-	"context"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -501,12 +500,6 @@ func (dg *derivedGauge) ValueFrom(valueFn func() float64) DerivedGauge {
 	registryLock.Unlock()
 
 	return dg
-}
-
-// RegisterPrometheusExporter registers the Prometheus exporter.
-func RegisterPrometheusExporter(ctx context.Context) error {
-	// Already registered in the package-level registry
-	return nil
 }
 
 // GetRegistry returns the Prometheus registry.

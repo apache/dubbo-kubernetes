@@ -149,6 +149,59 @@ jobs:
       - name: Lint and render charts
         run: make lint-helm
 
+  test:
+    name: Go Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: github.repository == 'apache/dubbo-kubernetes'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Run Go tests
+        run: go test ./dubbod/... ./pkg/... ./dubboctl/... ./dubboop/... ./dubbosdk/golang/...
+
+  test-dubbosdk:
+    name: Dubbo SDK Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: github.repository == 'apache/dubbo-kubernetes'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run dubbosdk tests
+        run: make test-dubbosdk
+
   required:
     name: CI Required
     runs-on: ubuntu-slim
@@ -161,6 +214,8 @@ jobs:
       - check
       - build
       - helm
+      - test
+      - test-dubbosdk
     steps:
       - name: Verify required jobs passed
         env:
@@ -168,13 +223,17 @@ jobs:
           CHECK_RESULT: ${{ needs.check.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           HELM_RESULT: ${{ needs.helm.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          SDK_TEST_RESULT: ${{ needs.test-dubbosdk.result }}
         run: |
           failed=0
           for job_result in \
             "lint=${LINT_RESULT}" \
             "check=${CHECK_RESULT}" \
             "build=${BUILD_RESULT}" \
-            "helm=${HELM_RESULT}"; do
+            "helm=${HELM_RESULT}" \
+            "test=${TEST_RESULT}" \
+            "test-dubbosdk=${SDK_TEST_RESULT}"; do
             job="${job_result%%=*}"
             result="${job_result#*=}"
             echo "${job}: ${result}"

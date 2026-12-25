@@ -52,6 +52,18 @@ impl DubboSdkAgent {
     pub fn cert_materials(&self) -> Option<PemMaterials> {
         self.cert_manager.as_ref()?.materials().ok()
     }
+
+    pub fn classify_sdk_target(symbol: &str) -> Option<&'static str> {
+        if symbol.starts_with("dubbo::protocol::triple") || symbol.starts_with("dubbo::triple") {
+            Some("dubbo-rust-triple")
+        } else if symbol.starts_with("dubbo::") {
+            Some("dubbo-rust-core")
+        } else if symbol.starts_with("xds_api::triple") || symbol.starts_with("triple::") {
+            Some("dubml-triple-xds")
+        } else {
+            None
+        }
+    }
 }
 
 fn load_cert_manager_if_present(config: &BootstrapConfig) -> Option<CertificateManager> {
@@ -225,5 +237,52 @@ mod tests {
         }
         assert_eq!(hits.get("10.0.0.1:50051"), Some(&4));
         assert_eq!(hits.get("10.0.0.2:50051"), Some(&2));
+    }
+
+    #[test]
+    fn loads_standard_tls_bootstrap_without_channel_creds_config_and_classifies_targets() {
+        let dir = unique_temp_dir("dubbo-rust-std-bs");
+        let bs_path = dir.join("triple-bootstrap.json");
+        fs::write(
+            &bs_path,
+            r#"{
+              "xds_servers": [{
+                "server_uri": "dubbod.dubbo-system.svc:26012",
+                "channel_creds": [{"type": "tls"}],
+                "server_features": ["xds_v3"]
+              }],
+              "node": {"id": "inherent~10.0.0.1~app.default~default.svc.cluster.local"},
+              "certificate_providers": {
+                "default": {
+                  "plugin_name": "file_watcher",
+                  "config": {
+                    "certificate_file": "/etc/dubbo/proxy/cert-chain.pem",
+                    "private_key_file": "/etc/dubbo/proxy/key.pem",
+                    "ca_certificate_file": "/etc/dubbo/proxy/root-cert.pem"
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = BootstrapConfig::load_with(|k| match k {
+            "DUBBO_SDK_AGENT_BOOTSTRAP" => Some(bs_path.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(cfg.tls_enabled);
+        assert_eq!(cfg.cert_chain_path, "/etc/dubbo/proxy/cert-chain.pem");
+        assert_eq!(cfg.root_cert_path, "/etc/dubbo/proxy/root-cert.pem");
+        assert_eq!(
+            DubboSdkAgent::classify_sdk_target("dubbo::protocol::triple::triple_invoker::TripleInvoker"),
+            Some("dubbo-rust-triple")
+        );
+        assert_eq!(
+            DubboSdkAgent::classify_sdk_target("xds_api::triple::Controller"),
+            Some("dubml-triple-xds")
+        );
+        assert_eq!(DubboSdkAgent::classify_sdk_target("std::io::Read"), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
