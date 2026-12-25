@@ -21,6 +21,7 @@ from typing import Mapping, Optional
 
 from .bootstrap import BootstrapConfig
 from .cert_manager import CertificateManager
+from .dubbo_hook import patch_triple_module
 from .sdk_detector import SdkDetector
 from .xds_client import Endpoint, TripleXdsClient
 
@@ -80,6 +81,14 @@ class DubboSdkAgent:
 
     def get_ssl_context(self) -> Optional[ssl.SSLContext]:
         return self.cert_manager.ssl_context if self.cert_manager else None
+
+    def patch_loaded_modules(self) -> int:
+        count = 0
+        for name in ("dubbo.protocol.triple.invoker", "dubbo.protocol.triple.connection"):
+            mod = sys.modules.get(name)
+            if mod is not None and patch_triple_module(mod, type(self).get_instance):
+                count += 1
+        return count
 
     @property
     def observed_modules(self) -> set[str]:

@@ -16,6 +16,7 @@
 'use strict';
 
 const Module = require('node:module');
+const { wrapDubboNodeExports } = require('./dubbo_hook');
 
 const TARGET_CAPABILITIES = [
   ['@apachedubbo/dubbo/protocol-triple', 'dubbo-js-triple'],
@@ -65,12 +66,21 @@ class SdkDetector {
     const self = this;
     this._originalLoad = Module._load;
     Module._load = function dubboSdkDetectorLoad(request, parent, isMain) {
+      let capability = null;
       try {
-        self.observe(request);
+        capability = self.observe(request);
       } catch (_) {
         // Fail-open observation only.
       }
-      return self._originalLoad.apply(this, arguments);
+      const loaded = self._originalLoad.apply(this, arguments);
+      if (capability === 'dubbo-js-node') {
+        try {
+          return wrapDubboNodeExports(loaded, () => globalThis.__DUBBO_SDK_AGENT__);
+        } catch (_) {
+          // Fail-open wrapping only.
+        }
+      }
+      return loaded;
     };
     this._installed = true;
   }

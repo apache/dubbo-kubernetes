@@ -15,6 +15,7 @@
 
 pub mod bootstrap;
 pub mod cert_manager;
+pub mod dubbo_adapter;
 pub mod json;
 pub mod proto_wire;
 pub mod xds_client;
@@ -406,6 +407,43 @@ mod tests {
             Some("dubml-triple-xds")
         );
         assert_eq!(DubboSdkAgent::classify_sdk_target("std::io::Read"), None);
+
+        // Verify DubboRustInvokerBridge URI rewriting and authority preservation.
+        let mut routes = HashMap::new();
+        routes.insert(
+            "order.shop.svc.cluster.local:50051".to_string(),
+            vec![xds_client::RouteRule {
+                path_prefix: "/org.apache.dubbo.OrderService/".to_string(),
+                cluster_name: "c1".to_string(),
+                weight: 100,
+            }],
+        );
+        let mut eps = HashMap::new();
+        eps.insert(
+            "c1".to_string(),
+            vec![xds_client::Endpoint {
+                host: "10.40.0.12".to_string(),
+                port: 50051,
+                weight: 1,
+                healthy: true,
+            }],
+        );
+        let agent = DubboSdkAgent::start_fail_open_with(|k| match k {
+            "DUBBO_SDK_AGENT_BOOTSTRAP" => Some(bs_path.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        agent
+            .xds_client
+            .update_snapshot(xds_client::XdsSnapshot::new("v1".to_string(), routes, eps));
+        let bridge = dubbo_adapter::DubboRustInvokerBridge::new(&agent);
+        let resolved = bridge
+            .resolve_uri("https://order.shop.svc.cluster.local:50051/org.apache.dubbo.OrderService/Create")
+            .unwrap();
+        assert_eq!(resolved.uri, "https://10.40.0.12:50051/org.apache.dubbo.OrderService/Create");
+        assert_eq!(resolved.authority, "order.shop.svc.cluster.local:50051");
+        assert_eq!(resolved.endpoint.address(), "10.40.0.12:50051");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
