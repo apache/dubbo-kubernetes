@@ -46,10 +46,18 @@ class CertificateManagerTest {
             assertEquals(1L, cm.getReloadCount());
             assertFalse(cm.reloadIfChanged(), "Unchanged files should not trigger reload");
 
+            // Capture key/trust managers once (as Netty SslContext does) and verify rotation reflects live.
+            var km = cm.getKeyManager();
+            var tm = cm.getTrustManager();
+            assertEquals("CN=workload-v1", km.getCertificateChain("workload")[0].getSubjectX500Principal().getName());
+            assertEquals("CN=workload-v1", tm.getAcceptedIssuers()[0].getSubjectX500Principal().getName());
+
             // Rotate credentials on disk and verify zero-downtime reload
             generateSelfSignedPem(dir.resolve("ks2.p12"), "CN=workload-v2", certPath, keyPath, rootPath);
             assertTrue(cm.reloadIfChanged(), "Rotated files should trigger reload");
             assertEquals(2L, cm.getReloadCount());
+            assertEquals("CN=workload-v2", km.getCertificateChain("workload")[0].getSubjectX500Principal().getName());
+            assertEquals("CN=workload-v2", tm.getAcceptedIssuers()[0].getSubjectX500Principal().getName());
         }
     }
 
