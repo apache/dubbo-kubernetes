@@ -320,4 +320,75 @@ public class AdsProbe {
 			t.Fatalf("Rust mTLS resolved = %q, want %q", got, wantAddr)
 		}
 	})
+
+	t.Run("rust-mtls-triple-rpc", func(t *testing.T) {
+		if _, err := exec.LookPath("cargo"); err != nil {
+			t.Skip("cargo not installed")
+		}
+		certs := generateContainerMTLSBundleWithSANs(t, []string{serviceHost}, nil)
+		backendPort, hits, closeBackend := startMTLSTripleBackend(t, certs.serverTLS, []byte(`{"orderId":"rust-ord-1"}`))
+		defer closeBackend()
+
+		rpcEnv := model.NewEnvironment()
+		rpcEnv.ConfigStore = memory.Make(collections.DubboGatewayAPI())
+		rpcEnv.ServiceDiscovery = e2eStaticSD{services: []*model.Service{svc}}
+		rpcEnv.Watcher = meshwatcher.ConfigAdapter(krt.NewStatic(&meshwatcher.MeshConfigResource{
+			MeshConfig: mesh.DefaultMeshConfig(),
+		}, true))
+		rpcEnv.Init()
+		rpcEnv.EndpointIndex.UpdateServiceEndpoints(model.ShardKey{}, serviceHost, "shop", []*model.DubboEndpoint{{
+			Addresses:       []string{"127.0.0.1"},
+			EndpointPort:    uint32(backendPort),
+			ServicePortName: "tri",
+			HealthStatus:    model.Healthy,
+			LbWeight:        1,
+			Namespace:       "shop",
+		}}, true)
+		rpcPush := model.NewPushContext()
+		rpcPush.InitContext(rpcEnv, nil, nil)
+		rpcEnv.SetPushContext(rpcPush)
+
+		rpcDS := xds.NewDiscoveryServer(rpcEnv, nil)
+		rpcDS.Authenticators = []security.Authenticator{e2eAuth{}}
+		rpcDS.Authorize = func(*model.Proxy, []string) error { return nil }
+		bootstrap.InitGenerators(rpcDS)
+		rpcStop := make(chan struct{})
+		defer close(rpcStop)
+		rpcDS.Start(rpcStop)
+		rpcDS.CachesSynced()
+
+		mtlsSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(certs.serverTLS)))
+		rpcDS.Register(mtlsSrv)
+		mlis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen mTLS: %v", err)
+		}
+		go func() { _ = mtlsSrv.Serve(mlis) }()
+		defer mtlsSrv.Stop()
+
+		certDir := t.TempDir()
+		rootFile := filepath.Join(certDir, "root-cert.pem")
+		certFile := filepath.Join(certDir, "cert-chain.pem")
+		keyFile := filepath.Join(certDir, "key.pem")
+		_ = os.WriteFile(rootFile, certs.rootPEM, 0o600)
+		_ = os.WriteFile(certFile, certs.clientPEM, 0o600)
+		_ = os.WriteFile(keyFile, certs.clientKey, 0o600)
+
+		manifest := filepath.Join(root, "dubbosdk", "rust", "Cargo.toml")
+		cmd := exec.Command("cargo", "run", "--quiet", "--manifest-path", manifest, "--bin", "ads_probe", "--",
+			"https://"+mlis.Addr().String(), domain, methodPath, "--rpc", `{"item":"rust"}`)
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(),
+			"DUBBO_CA_ROOT_CERT="+rootFile,
+			"DUBBO_CERT_CHAIN="+certFile,
+			"DUBBO_PRIVATE_KEY="+keyFile,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("Rust mTLS Triple RPC E2E failed: %v\n%s", err, string(out))
+		}
+		if got := strings.TrimSpace(string(out)); got != `{"orderId":"rust-ord-1"}` || hits.Load() != 1 {
+			t.Fatalf("Rust mTLS Triple RPC reply=%q hits=%d", got, hits.Load())
+		}
+	})
 }
