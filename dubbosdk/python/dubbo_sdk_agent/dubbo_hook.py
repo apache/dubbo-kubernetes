@@ -110,11 +110,32 @@ def resolve_triple_target(
     return rewritten, ssl_ctx
 
 
+def _cert_generation(agent: Any) -> int:
+    cm = getattr(agent, "cert_manager", None)
+    return int(getattr(cm, "reload_count", 0)) if cm is not None else 0
+
+
+def _extract_path_from_headers(headers: Any) -> str:
+    if not headers:
+        return "/"
+    try:
+        items = headers.items() if hasattr(headers, "items") else headers
+        for k, v in items:
+            key = k.decode("latin1") if isinstance(k, (bytes, bytearray)) else str(k)
+            if key == ":path":
+                val = v.decode("latin1") if isinstance(v, (bytes, bytearray)) else str(v)
+                return val or "/"
+    except Exception:
+        pass
+    return "/"
+
+
 def patch_triple_module(module: Any, agent_provider: Callable[[], Any]) -> bool:
     """Fail-open, idempotent patch for dubbo.protocol.triple.{invoker,connection} classes.
 
-    Wraps TripleClient / TripleInvoker initialization or invocation methods so
-    outbound Triple targets are resolved via xDS and configured with workload mTLS.
+    Wraps TripleClient / TripleInvoker initialization and TripleClient.open_stream/aclose so
+    outbound Triple targets are resolved via xDS per request, pick up live EDS & mTLS cert
+    rotations, and configure workload mTLS automatically.
     """
     patched = False
     for cls_name in ("TripleClient", "TripleInvoker"):
@@ -125,12 +146,14 @@ def patch_triple_module(module: Any, agent_provider: Callable[[], Any]) -> bool:
         if not callable(orig_init):
             continue
 
-        def _make_init(orig: Callable[..., Any]) -> Callable[..., Any]:
+        def _make_init(orig: Callable[..., Any], target_cls_name: str) -> Callable[..., Any]:
             def _wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
                 agent = agent_provider() if callable(agent_provider) else agent_provider
+                orig_url_val: Any = None
                 if agent is not None:
                     if "url" in kwargs:
                         raw_url = kwargs["url"]
+                        orig_url_val = raw_url
                         if _is_dubbo_url_object(raw_url):
                             kwargs["url"] = resolve_triple_url_object(raw_url, agent)
                         elif isinstance(raw_url, str):
@@ -140,6 +163,7 @@ def patch_triple_module(module: Any, agent_provider: Callable[[], Any]) -> bool:
                                 kwargs["ssl_context"] = ssl_ctx
                     elif args:
                         first = args[0]
+                        orig_url_val = first
                         if _is_dubbo_url_object(first):
                             args = (resolve_triple_url_object(first, agent),) + args[1:]
                         elif isinstance(first, str):
@@ -148,11 +172,83 @@ def patch_triple_module(module: Any, agent_provider: Callable[[], Any]) -> bool:
                             if ssl_ctx is not None and kwargs.get("ssl_context") is None:
                                 kwargs["ssl_context"] = ssl_ctx
                 orig(self, *args, **kwargs)
+                if target_cls_name == "TripleClient":
+                    self._dubbo_orig_url = orig_url_val
+                    self._dubbo_cert_gen = _cert_generation(agent) if agent is not None else 0
+                    self._dubbo_dynamic_clients = {}
 
             return _wrapped_init
 
         try:
-            setattr(cls, "__init__", _make_init(orig_init))
+            setattr(cls, "__init__", _make_init(orig_init, cls_name))
+
+            if cls_name == "TripleClient":
+                orig_open_stream = getattr(cls, "open_stream", None)
+                if callable(orig_open_stream):
+                    def _make_open_stream(
+                        orig_fn: Callable[..., Any], client_cls: Any
+                    ) -> Callable[..., Any]:
+                        async def _wrapped_open_stream(
+                            self: Any, headers: Any, *args: Any, **kwargs: Any
+                        ) -> Any:
+                            agent = agent_provider() if callable(agent_provider) else agent_provider
+                            orig_url = getattr(self, "_dubbo_orig_url", None)
+                            if agent is not None and _is_dubbo_url_object(orig_url):
+                                method_path = _extract_path_from_headers(headers)
+                                resolved_url = resolve_triple_url_object(orig_url, agent, method_path)
+                                cert_gen = _cert_generation(agent)
+                                cur_url = getattr(self, "url", None)
+                                cur_key = (
+                                    getattr(cur_url, "host", None),
+                                    getattr(cur_url, "port", None),
+                                    getattr(self, "_dubbo_cert_gen", 0),
+                                )
+                                target_key = (
+                                    getattr(resolved_url, "host", None),
+                                    getattr(resolved_url, "port", None),
+                                    cert_gen,
+                                )
+                                if target_key != cur_key and target_key[0]:
+                                    peers = getattr(self, "_dubbo_dynamic_clients", None)
+                                    if peers is None:
+                                        peers = {}
+                                        self._dubbo_dynamic_clients = peers
+                                    peer = peers.get(target_key)
+                                    if peer is None:
+                                        peer = object.__new__(client_cls)
+                                        orig_init(peer, resolved_url)
+                                        peer._dubbo_orig_url = None
+                                        peer._dubbo_cert_gen = cert_gen
+                                        peer._dubbo_dynamic_clients = {}
+                                        aenter = getattr(peer, "__aenter__", None)
+                                        if callable(aenter):
+                                            await aenter()
+                                        peers[target_key] = peer
+                                    return await orig_fn(peer, headers, *args, **kwargs)
+                            return await orig_fn(self, headers, *args, **kwargs)
+
+                        return _wrapped_open_stream
+
+                    setattr(cls, "open_stream", _make_open_stream(orig_open_stream, cls))
+
+                orig_aclose = getattr(cls, "aclose", None)
+                if callable(orig_aclose):
+                    def _make_aclose(orig_fn: Callable[..., Any]) -> Callable[..., Any]:
+                        async def _wrapped_aclose(self: Any) -> Any:
+                            peers = getattr(self, "_dubbo_dynamic_clients", None)
+                            if isinstance(peers, dict):
+                                for peer in list(peers.values()):
+                                    try:
+                                        await orig_fn(peer)
+                                    except Exception:
+                                        pass
+                                peers.clear()
+                            return await orig_fn(self)
+
+                        return _wrapped_aclose
+
+                    setattr(cls, "aclose", _make_aclose(orig_aclose))
+
             setattr(cls, _PATCHED_ATTR, True)
             patched = True
         except Exception:

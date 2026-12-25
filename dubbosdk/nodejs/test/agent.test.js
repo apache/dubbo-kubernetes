@@ -414,6 +414,45 @@ agent.close();
     assert.equal(parsed.hasCa, true);
     assert.equal(parsed.helperValue, 'preserved-export');
     assert.ok(parsed.caps.includes('dubbo-js-node'));
+
+    // Also verify high-level createDubbo().createReference() xDS + SNI + mTLS wrapping.
+    const mockAppExports = {
+      createDubbo() {
+        return {
+          createReference(_svc, opts) {
+            return { client: { opts } };
+          },
+          reference(svc, opts) {
+            return this.createReference(svc, opts).client;
+          },
+        };
+      },
+    };
+    const agent2 = DubboSdkAgent.startFailOpen({
+      XDS_ADDRESS: 'dubbod.dubbo-system.svc:26012',
+      DUBBO_CERT_CHAIN: certPath,
+      DUBBO_PRIVATE_KEY: keyPath,
+      DUBBO_CA_ROOT_CERT: rootPath,
+    }, false);
+    try {
+      agent2.xdsClient.updateSnapshot(new XdsSnapshot(
+        'v3',
+        { 'order.shop.svc.cluster.local:50051': [{ pathPrefix: '/', clusterName: 'c1', weight: 100 }] },
+        { c1: [{ host: '10.88.0.5', port: 50051, weight: 1, healthy: true }] },
+      ));
+      const wrappedApp = wrapDubboNodeExports(mockAppExports, () => agent2);
+      const app = wrappedApp.createDubbo({});
+      const client = app.reference({ typeName: 'OrderService' }, {
+        target: { url: 'https://order.shop.svc.cluster.local:50051' },
+      });
+      assert.equal(client.opts.target.url, 'https://10.88.0.5:50051');
+      assert.equal(client.opts.connection.tls.servername, 'order.shop.svc.cluster.local');
+      assert.ok(client.opts.connection.tls.ca);
+      assert.ok(client.opts.connection.tls.cert);
+      assert.ok(client.opts.connection.tls.key);
+    } finally {
+      agent2.close();
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
