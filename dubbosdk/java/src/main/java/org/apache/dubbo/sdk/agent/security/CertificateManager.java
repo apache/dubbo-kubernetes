@@ -165,6 +165,26 @@ public final class CertificateManager implements Closeable {
         return sslContext;
     }
 
+    public X509ExtendedKeyManager getKeyManager() {
+        return activeKeyManager.get();
+    }
+
+    public X509ExtendedTrustManager getTrustManager() {
+        return activeTrustManager.get();
+    }
+
+    public Path getCertChainPath() {
+        return certChainPath;
+    }
+
+    public Path getPrivateKeyPath() {
+        return privateKeyPath;
+    }
+
+    public Path getRootCertPath() {
+        return rootCertPath;
+    }
+
     public long getReloadCount() {
         return reloadCount.get();
     }
