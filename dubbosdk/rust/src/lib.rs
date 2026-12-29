@@ -16,6 +16,7 @@
 pub mod bootstrap;
 pub mod cert_manager;
 pub mod json;
+pub mod proto_wire;
 pub mod xds_client;
 
 use std::path::Path;
@@ -181,33 +182,155 @@ mod tests {
 
     #[test]
     fn syncs_xds_and_routes_weighted_healthy_endpoints() {
+        let cluster_name = "outbound|50051||order.shop.svc.cluster.local";
+        let route_name = "50051";
+
+        let mut rds_ref = Vec::new();
+        proto_wire::write_string(&mut rds_ref, 2, route_name);
+        let mut hcm = Vec::new();
+        proto_wire::write_bytes(&mut hcm, 3, &rds_ref);
+        let mut api_l = Vec::new();
+        proto_wire::write_bytes(&mut api_l, 1, &proto_wire::encode_any(proto_wire::TYPE_HCM, &hcm));
+        let mut listener_msg = Vec::new();
+        proto_wire::write_string(&mut listener_msg, 1, "order.shop.svc.cluster.local:50051");
+        proto_wire::write_bytes(&mut listener_msg, 19, &api_l);
+
+        let mut rmatch = Vec::new();
+        proto_wire::write_string(&mut rmatch, 1, "/org.apache.dubbo.OrderService/");
+        let mut raction = Vec::new();
+        proto_wire::write_string(&mut raction, 1, cluster_name);
+        let mut rentry = Vec::new();
+        proto_wire::write_bytes(&mut rentry, 2, &rmatch);
+        proto_wire::write_bytes(&mut rentry, 3, &raction);
+        let mut vh = Vec::new();
+        proto_wire::write_string(&mut vh, 1, "order-vh");
+        proto_wire::write_string(&mut vh, 2, "order.shop.svc.cluster.local");
+        proto_wire::write_bytes(&mut vh, 3, &rentry);
+        let mut route_cfg_msg = Vec::new();
+        proto_wire::write_string(&mut route_cfg_msg, 1, route_name);
+        proto_wire::write_bytes(&mut route_cfg_msg, 2, &vh);
+
+        let mut eds_cfg = Vec::new();
+        proto_wire::write_string(&mut eds_cfg, 2, cluster_name);
+        let mut cluster_msg = Vec::new();
+        proto_wire::write_string(&mut cluster_msg, 1, cluster_name);
+        proto_wire::write_bytes(&mut cluster_msg, 3, &eds_cfg);
+
+        let make_lb_ep = |host: &str, port: u32, weight: u32, health: u32| -> Vec<u8> {
+            let mut sa = Vec::new();
+            proto_wire::write_string(&mut sa, 2, host);
+            proto_wire::write_uint32(&mut sa, 3, port);
+            let mut addr = Vec::new();
+            proto_wire::write_bytes(&mut addr, 1, &sa);
+            let mut ep = Vec::new();
+            proto_wire::write_bytes(&mut ep, 1, &addr);
+            let mut w = Vec::new();
+            proto_wire::write_uint32(&mut w, 1, weight);
+            let mut lb = Vec::new();
+            proto_wire::write_bytes(&mut lb, 1, &ep);
+            proto_wire::write_uint32(&mut lb, 2, health);
+            proto_wire::write_bytes(&mut lb, 4, &w);
+            lb
+        };
+        let mut locality = Vec::new();
+        proto_wire::write_bytes(&mut locality, 2, &make_lb_ep("10.0.0.1", 50051, 2, 1));
+        proto_wire::write_bytes(&mut locality, 2, &make_lb_ep("10.0.0.2", 50051, 1, 1));
+        proto_wire::write_bytes(&mut locality, 2, &make_lb_ep("10.0.0.3", 50051, 5, 2));
+        let mut cla_msg = Vec::new();
+        proto_wire::write_string(&mut cla_msg, 1, cluster_name);
+        proto_wire::write_bytes(&mut cla_msg, 2, &locality);
+
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let body = r#"{
-          "version_info": "v15",
-          "routes": {
-            "order.shop.svc.cluster.local": [
-              {"path_prefix": "/org.apache.dubbo.OrderService/", "cluster": "outbound|50051||order.shop.svc.cluster.local", "weight": 100}
-            ]
-          },
-          "endpoints": {
-            "outbound|50051||order.shop.svc.cluster.local": [
-              {"host": "10.0.0.1", "port": 50051, "weight": 2, "healthy": true},
-              {"host": "10.0.0.2", "port": 50051, "weight": 1, "healthy": true},
-              {"host": "10.0.0.3", "port": 50051, "weight": 5, "healthy": false}
-            ]
-          }
-        }"#;
 
         let handle = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
+                let mut preface = [0u8; 24];
+                if stream.read_exact(&mut preface).is_err() {
+                    return;
+                }
+                let _ = stream.write_all(&proto_wire::h2_frame(proto_wire::FRAME_SETTINGS, 0, 0, &[]));
+                let _ = stream.flush();
+
+                let mut rx = Vec::new();
+                let mut sent = std::collections::HashSet::new();
+                let mut hdr_sent = false;
+                loop {
+                    let mut hdr = [0u8; 9];
+                    if stream.read_exact(&mut hdr).is_err() {
+                        break;
+                    }
+                    let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                    let ftype = hdr[3];
+                    let flags = hdr[4];
+                    let sid = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) & 0x7FFF_FFFF;
+                    let mut payload = vec![0u8; len];
+                    if len > 0 && stream.read_exact(&mut payload).is_err() {
+                        break;
+                    }
+                    if ftype == proto_wire::FRAME_DATA && (flags & proto_wire::FLAG_END_STREAM) != 0 && len == 0 {
+                        break;
+                    }
+                    if ftype == proto_wire::FRAME_SETTINGS && (flags & proto_wire::FLAG_ACK) == 0 {
+                        let _ = stream.write_all(&proto_wire::h2_frame(
+                            proto_wire::FRAME_SETTINGS,
+                            proto_wire::FLAG_ACK,
+                            0,
+                            &[],
+                        ));
+                        let _ = stream.flush();
+                    } else if ftype == proto_wire::FRAME_HEADERS && !hdr_sent {
+                        hdr_sent = true;
+                        let resp_hdrs = proto_wire::encode_hpack_literal_headers(&[
+                            (":status", "200"),
+                            ("content-type", "application/grpc"),
+                        ]);
+                        let _ = stream.write_all(&proto_wire::h2_frame(
+                            proto_wire::FRAME_HEADERS,
+                            proto_wire::FLAG_END_HEADERS,
+                            sid,
+                            &resp_hdrs,
+                        ));
+                        let _ = stream.flush();
+                    } else if ftype == proto_wire::FRAME_DATA {
+                        rx.extend_from_slice(&payload);
+                        while rx.len() >= 5 {
+                            let mlen = u32::from_be_bytes([rx[1], rx[2], rx[3], rx[4]]) as usize;
+                            if rx.len() < 5 + mlen {
+                                break;
+                            }
+                            let text = String::from_utf8_lossy(&rx[5..5 + mlen]).into_owned();
+                            rx.drain(..5 + mlen);
+                            let pair: Option<(&str, &[u8])> =
+                                if text.contains(proto_wire::TYPE_LISTENER) && sent.insert("lds") {
+                                    Some((proto_wire::TYPE_LISTENER, &listener_msg))
+                                } else if text.contains(proto_wire::TYPE_ROUTE) && sent.insert("rds") {
+                                    Some((proto_wire::TYPE_ROUTE, &route_cfg_msg))
+                                } else if text.contains(proto_wire::TYPE_CLUSTER) && sent.insert("cds") {
+                                    Some((proto_wire::TYPE_CLUSTER, &cluster_msg))
+                                } else if text.contains(proto_wire::TYPE_ENDPOINT) && sent.insert("eds") {
+                                    Some((proto_wire::TYPE_ENDPOINT, &cla_msg))
+                                } else {
+                                    None
+                                };
+                            if let Some((out_type, out_res)) = pair {
+                                let resp = proto_wire::encode_discovery_response(
+                                    "v15",
+                                    out_type,
+                                    &format!("n-{out_type}"),
+                                    &[(out_type, out_res)],
+                                );
+                                let _ = stream.write_all(&proto_wire::h2_frame(
+                                    proto_wire::FRAME_DATA,
+                                    0,
+                                    sid,
+                                    &proto_wire::frame_grpc_message(&resp),
+                                ));
+                                let _ = stream.flush();
+                            }
+                        }
+                    }
+                }
             }
         });
 

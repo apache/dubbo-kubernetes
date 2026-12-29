@@ -29,7 +29,9 @@ import (
 	listener "github.com/dubml/xds-api/listener/v1"
 	route "github.com/dubml/xds-api/route/v1"
 	discovery "github.com/dubml/xds-api/service/discovery/v1"
+	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -77,10 +79,7 @@ func DetectDubboSDK(info *debug.BuildInfo) []string {
 	return out
 }
 
-// SyncADSOnce performs a full LDS -> RDS -> CDS -> EDS discovery roundtrip
-// against dubbod's /service.discovery.v1.AggregatedDiscoveryService/StreamAggregatedResources
-// endpoint and atomically publishes the resulting XdsSnapshot.
-func (c *TripleXdsClient) SyncADSOnce(ctx context.Context, listenerNames ...string) error {
+func (c *TripleXdsClient) dialADS() (*grpc.ClientConn, error) {
 	target := normalizeADSTarget(c.config.XDSServerURI)
 	var dialOpt grpc.DialOption
 	if c.config.TLSEnabled && c.certManager != nil {
@@ -88,11 +87,31 @@ func (c *TripleXdsClient) SyncADSOnce(ctx context.Context, listenerNames ...stri
 	} else {
 		dialOpt = grpc.WithTransportCredentials(insecure.NewCredentials())
 	}
+	return grpc.NewClient(target, dialOpt)
+}
 
-	conn, err := grpc.NewClient(target, dialOpt)
+func (c *TripleXdsClient) buildNode() (*core.Node, error) {
+	meta, err := structpb.NewStruct(map[string]any{
+		"GENERATOR": "triple",
+		"NAMESPACE": c.config.Namespace,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &core.Node{
+		Id:       c.config.NodeID,
+		Metadata: meta,
+	}, nil
+}
+
+// WatchADS maintains a long-lived ADS bidirectional stream against dubbod,
+// dynamically managing LDS -> RDS -> CDS -> EDS subscriptions, sending ACKs/NACKs,
+// and publishing snapshots on every control-plane push until ctx is cancelled or the stream ends.
+func (c *TripleXdsClient) WatchADS(ctx context.Context, listenerNames ...string) error {
+	conn, err := c.dialADS()
 	if err != nil {
 		c.connected.Store(false)
-		return fmt.Errorf("dial dubbod ADS %q: %w", target, err)
+		return fmt.Errorf("dial dubbod ADS: %w", err)
 	}
 	defer conn.Close()
 
@@ -103,17 +122,93 @@ func (c *TripleXdsClient) SyncADSOnce(ctx context.Context, listenerNames ...stri
 	}
 	defer func() { _ = stream.CloseSend() }()
 
-	meta, err := structpb.NewStruct(map[string]any{
-		"GENERATOR": "triple",
-		"NAMESPACE": c.config.Namespace,
-	})
+	node, err := c.buildNode()
 	if err != nil {
 		return err
 	}
-	node := &core.Node{
-		Id:       c.config.NodeID,
-		Metadata: meta,
+
+	state := newADSStreamState(listenerNames)
+	if err := stream.Send(&discovery.DiscoveryRequest{
+		Node:          node,
+		TypeUrl:       xdsListenerTypeURL,
+		ResourceNames: listenerNames,
+	}); err != nil {
+		c.connected.Store(false)
+		return err
 	}
+
+	for {
+		resp, err := stream.Recv()
+		if err != nil {
+			c.connected.Store(false)
+			return err
+		}
+		c.connected.Store(true)
+
+		applyErr := state.apply(resp)
+		ackReq := &discovery.DiscoveryRequest{
+			Node:          node,
+			TypeUrl:       resp.GetTypeUrl(),
+			ResourceNames: state.subscribedNames(resp.GetTypeUrl()),
+			VersionInfo:   state.acceptedVersion[resp.GetTypeUrl()],
+			ResponseNonce: resp.GetNonce(),
+		}
+		if applyErr != nil {
+			ackReq.ErrorDetail = &rpcstatus.Status{
+				Code:    int32(codes.InvalidArgument),
+				Message: applyErr.Error(),
+			}
+			_ = stream.Send(ackReq)
+			continue
+		}
+		state.acceptedVersion[resp.GetTypeUrl()] = resp.GetVersionInfo()
+		ackReq.VersionInfo = resp.GetVersionInfo()
+		if err := stream.Send(ackReq); err != nil {
+			c.connected.Store(false)
+			return err
+		}
+
+		// Subscribe to newly discovered downstream resources (RDS, CDS, EDS).
+		for _, sub := range state.pendingSubscriptions() {
+			if err := stream.Send(&discovery.DiscoveryRequest{
+				Node:          node,
+				TypeUrl:       sub.typeURL,
+				ResourceNames: sub.names,
+				VersionInfo:   state.acceptedVersion[sub.typeURL],
+			}); err != nil {
+				c.connected.Store(false)
+				return err
+			}
+		}
+
+		c.UpdateSnapshot(state.buildSnapshot(resp.GetVersionInfo()))
+	}
+}
+
+// SyncADSOnce performs a single complete LDS -> RDS -> CDS -> EDS discovery roundtrip
+// against dubbod's /service.discovery.v1.AggregatedDiscoveryService/StreamAggregatedResources
+// endpoint and atomically publishes the resulting XdsSnapshot.
+func (c *TripleXdsClient) SyncADSOnce(ctx context.Context, listenerNames ...string) error {
+	conn, err := c.dialADS()
+	if err != nil {
+		c.connected.Store(false)
+		return fmt.Errorf("dial dubbod ADS: %w", err)
+	}
+	defer conn.Close()
+
+	stream, err := discovery.NewAggregatedDiscoveryServiceClient(conn).StreamAggregatedResources(ctx)
+	if err != nil {
+		c.connected.Store(false)
+		return fmt.Errorf("open ADS stream: %w", err)
+	}
+	defer func() { _ = stream.CloseSend() }()
+
+	node, err := c.buildNode()
+	if err != nil {
+		return err
+	}
+
+	state := newADSStreamState(listenerNames)
 
 	// 1. LDS
 	ldsResp, err := sendAndRecvADS(stream, &discovery.DiscoveryRequest{
@@ -125,99 +220,46 @@ func (c *TripleXdsClient) SyncADSOnce(ctx context.Context, listenerNames ...stri
 		c.connected.Store(false)
 		return fmt.Errorf("LDS sync: %w", err)
 	}
-
-	next := &XdsSnapshot{
-		Version:            ldsResp.GetVersionInfo(),
-		RoutesByDomain:     map[string][]RouteRule{},
-		EndpointsByCluster: map[string][]Endpoint{},
+	if err := state.apply(ldsResp); err != nil {
+		return fmt.Errorf("LDS decode: %w", err)
 	}
-
-	routeNameSet := map[string]struct{}{}
-	for _, anyRes := range ldsResp.GetResources() {
-		l := &listener.Listener{}
-		if err := anyRes.UnmarshalTo(l); err != nil {
-			continue
-		}
-		apiAny := l.GetApiListener().GetApiListener()
-		if apiAny == nil {
-			continue
-		}
-		hcm := &hcmv1.HttpConnectionManager{}
-		if err := apiAny.UnmarshalTo(hcm); err != nil {
-			continue
-		}
-		if rds := hcm.GetRds(); rds != nil && rds.GetRouteConfigName() != "" {
-			routeNameSet[rds.GetRouteConfigName()] = struct{}{}
-		}
-		if rc := hcm.GetRouteConfig(); rc != nil {
-			collectRouteConfig(next, rc)
-		}
-	}
+	lastVersion := ldsResp.GetVersionInfo()
 
 	// 2. RDS
-	if len(routeNameSet) > 0 {
-		routeNames := sortedKeys(routeNameSet)
+	if rdsNames := state.desiredRDSNames(); len(rdsNames) > 0 {
 		rdsResp, err := sendAndRecvADS(stream, &discovery.DiscoveryRequest{
 			Node:          node,
 			TypeUrl:       xdsRouteTypeURL,
-			ResourceNames: routeNames,
+			ResourceNames: rdsNames,
 		})
 		if err != nil {
 			c.connected.Store(false)
 			return fmt.Errorf("RDS sync: %w", err)
 		}
+		if err := state.apply(rdsResp); err != nil {
+			return fmt.Errorf("RDS decode: %w", err)
+		}
 		if rdsResp.GetVersionInfo() != "" {
-			next.Version = rdsResp.GetVersionInfo()
-		}
-		for _, anyRes := range rdsResp.GetResources() {
-			rc := &route.RouteConfiguration{}
-			if err := anyRes.UnmarshalTo(rc); err != nil {
-				continue
-			}
-			collectRouteConfig(next, rc)
-		}
-	}
-
-	// Collect referenced clusters from routes.
-	clusterNameSet := map[string]struct{}{}
-	for _, rules := range next.RoutesByDomain {
-		for _, r := range rules {
-			if r.ClusterName != "" {
-				clusterNameSet[r.ClusterName] = struct{}{}
-			}
+			lastVersion = rdsResp.GetVersionInfo()
 		}
 	}
 
 	// 3. CDS -> 4. EDS
-	if len(clusterNameSet) > 0 {
-		clusterNames := sortedKeys(clusterNameSet)
+	if cdsNames := state.desiredCDSNames(); len(cdsNames) > 0 {
 		cdsResp, err := sendAndRecvADS(stream, &discovery.DiscoveryRequest{
 			Node:          node,
 			TypeUrl:       xdsClusterTypeURL,
-			ResourceNames: clusterNames,
+			ResourceNames: cdsNames,
 		})
 		if err != nil {
 			c.connected.Store(false)
 			return fmt.Errorf("CDS sync: %w", err)
 		}
-
-		edsNameSet := map[string]struct{}{}
-		for _, anyRes := range cdsResp.GetResources() {
-			cl := &cluster.Cluster{}
-			if err := anyRes.UnmarshalTo(cl); err != nil {
-				continue
-			}
-			edsService := cl.GetEdsClusterConfig().GetServiceName()
-			if edsService == "" {
-				edsService = cl.GetName()
-			}
-			if edsService != "" {
-				edsNameSet[edsService] = struct{}{}
-			}
+		if err := state.apply(cdsResp); err != nil {
+			return fmt.Errorf("CDS decode: %w", err)
 		}
 
-		if len(edsNameSet) > 0 {
-			edsNames := sortedKeys(edsNameSet)
+		if edsNames := state.desiredEDSNames(); len(edsNames) > 0 {
 			edsResp, err := sendAndRecvADS(stream, &discovery.DiscoveryRequest{
 				Node:          node,
 				TypeUrl:       xdsEndpointTypeURL,
@@ -227,22 +269,198 @@ func (c *TripleXdsClient) SyncADSOnce(ctx context.Context, listenerNames ...stri
 				c.connected.Store(false)
 				return fmt.Errorf("EDS sync: %w", err)
 			}
-			if edsResp.GetVersionInfo() != "" {
-				next.Version = edsResp.GetVersionInfo()
+			if err := state.apply(edsResp); err != nil {
+				return fmt.Errorf("EDS decode: %w", err)
 			}
-			for _, anyRes := range edsResp.GetResources() {
-				cla := &endpoint.ClusterLoadAssignment{}
-				if err := anyRes.UnmarshalTo(cla); err != nil {
-					continue
-				}
-				collectCLA(next, cla)
+			if edsResp.GetVersionInfo() != "" {
+				lastVersion = edsResp.GetVersionInfo()
 			}
 		}
 	}
 
-	c.snapshot.Store(next)
 	c.connected.Store(true)
+	c.UpdateSnapshot(state.buildSnapshot(lastVersion))
 	return nil
+}
+
+type adsSubscription struct {
+	typeURL string
+	names   []string
+}
+
+type adsStreamState struct {
+	listenerNames   []string
+	acceptedVersion map[string]string
+	sentSubs        map[string]string
+
+	inlineRoutes map[string][]RouteRule
+	rdsNames     map[string]struct{}
+	rdsRoutes    map[string][]RouteRule
+	edsNames     map[string]struct{}
+	endpoints    map[string][]Endpoint
+}
+
+func newADSStreamState(listenerNames []string) *adsStreamState {
+	return &adsStreamState{
+		listenerNames:   append([]string(nil), listenerNames...),
+		acceptedVersion: map[string]string{},
+		sentSubs:        map[string]string{},
+		inlineRoutes:    map[string][]RouteRule{},
+		rdsNames:        map[string]struct{}{},
+		rdsRoutes:       map[string][]RouteRule{},
+		edsNames:        map[string]struct{}{},
+		endpoints:       map[string][]Endpoint{},
+	}
+}
+
+func (s *adsStreamState) apply(resp *discovery.DiscoveryResponse) error {
+	switch resp.GetTypeUrl() {
+	case xdsListenerTypeURL:
+		inlineRoutes := map[string][]RouteRule{}
+		rdsNames := map[string]struct{}{}
+		for _, anyRes := range resp.GetResources() {
+			l := &listener.Listener{}
+			if err := anyRes.UnmarshalTo(l); err != nil {
+				return fmt.Errorf("unmarshal Listener: %w", err)
+			}
+			apiAny := l.GetApiListener().GetApiListener()
+			if apiAny == nil {
+				continue
+			}
+			hcm := &hcmv1.HttpConnectionManager{}
+			if err := apiAny.UnmarshalTo(hcm); err != nil {
+				return fmt.Errorf("unmarshal HttpConnectionManager: %w", err)
+			}
+			if rds := hcm.GetRds(); rds != nil && rds.GetRouteConfigName() != "" {
+				rdsNames[rds.GetRouteConfigName()] = struct{}{}
+			}
+			if rc := hcm.GetRouteConfig(); rc != nil {
+				collectRouteConfigMap(inlineRoutes, rc)
+			}
+		}
+		s.inlineRoutes = inlineRoutes
+		s.rdsNames = rdsNames
+		return nil
+
+	case xdsRouteTypeURL:
+		rdsRoutes := map[string][]RouteRule{}
+		for _, anyRes := range resp.GetResources() {
+			rc := &route.RouteConfiguration{}
+			if err := anyRes.UnmarshalTo(rc); err != nil {
+				return fmt.Errorf("unmarshal RouteConfiguration: %w", err)
+			}
+			collectRouteConfigMap(rdsRoutes, rc)
+		}
+		s.rdsRoutes = rdsRoutes
+		return nil
+
+	case xdsClusterTypeURL:
+		edsNames := map[string]struct{}{}
+		for _, anyRes := range resp.GetResources() {
+			cl := &cluster.Cluster{}
+			if err := anyRes.UnmarshalTo(cl); err != nil {
+				return fmt.Errorf("unmarshal Cluster: %w", err)
+			}
+			edsService := cl.GetEdsClusterConfig().GetServiceName()
+			if edsService == "" {
+				edsService = cl.GetName()
+			}
+			if edsService != "" {
+				edsNames[edsService] = struct{}{}
+			}
+		}
+		s.edsNames = edsNames
+		return nil
+
+	case xdsEndpointTypeURL:
+		for _, anyRes := range resp.GetResources() {
+			cla := &endpoint.ClusterLoadAssignment{}
+			if err := anyRes.UnmarshalTo(cla); err != nil {
+				return fmt.Errorf("unmarshal ClusterLoadAssignment: %w", err)
+			}
+			if cla.GetClusterName() != "" {
+				s.endpoints[cla.GetClusterName()] = decodeCLAEndpoints(cla)
+			}
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unsupported ADS type_url %q", resp.GetTypeUrl())
+	}
+}
+
+func (s *adsStreamState) desiredRDSNames() []string {
+	return sortedKeys(s.rdsNames)
+}
+
+func (s *adsStreamState) desiredCDSNames() []string {
+	clusters := map[string]struct{}{}
+	for _, m := range []map[string][]RouteRule{s.inlineRoutes, s.rdsRoutes} {
+		for _, rules := range m {
+			for _, r := range rules {
+				if r.ClusterName != "" {
+					clusters[r.ClusterName] = struct{}{}
+				}
+			}
+		}
+	}
+	return sortedKeys(clusters)
+}
+
+func (s *adsStreamState) desiredEDSNames() []string {
+	return sortedKeys(s.edsNames)
+}
+
+func (s *adsStreamState) subscribedNames(typeURL string) []string {
+	switch typeURL {
+	case xdsListenerTypeURL:
+		return s.listenerNames
+	case xdsRouteTypeURL:
+		return s.desiredRDSNames()
+	case xdsClusterTypeURL:
+		return s.desiredCDSNames()
+	case xdsEndpointTypeURL:
+		return s.desiredEDSNames()
+	default:
+		return nil
+	}
+}
+
+func (s *adsStreamState) pendingSubscriptions() []adsSubscription {
+	var out []adsSubscription
+	check := func(typeURL string, names []string) {
+		if len(names) == 0 {
+			return
+		}
+		key := strings.Join(names, "\x00")
+		if s.sentSubs[typeURL] == key {
+			return
+		}
+		s.sentSubs[typeURL] = key
+		out = append(out, adsSubscription{typeURL: typeURL, names: names})
+	}
+	check(xdsRouteTypeURL, s.desiredRDSNames())
+	check(xdsClusterTypeURL, s.desiredCDSNames())
+	check(xdsEndpointTypeURL, s.desiredEDSNames())
+	return out
+}
+
+func (s *adsStreamState) buildSnapshot(version string) *XdsSnapshot {
+	snap := &XdsSnapshot{
+		Version:            version,
+		RoutesByDomain:     map[string][]RouteRule{},
+		EndpointsByCluster: map[string][]Endpoint{},
+	}
+	for domain, rules := range s.inlineRoutes {
+		snap.RoutesByDomain[domain] = append(snap.RoutesByDomain[domain], rules...)
+	}
+	for domain, rules := range s.rdsRoutes {
+		snap.RoutesByDomain[domain] = append(snap.RoutesByDomain[domain], rules...)
+	}
+	for cl, eps := range s.endpoints {
+		snap.EndpointsByCluster[cl] = append([]Endpoint(nil), eps...)
+	}
+	return snap
 }
 
 func sendAndRecvADS(
@@ -258,7 +476,6 @@ func sendAndRecvADS(
 			return nil, err
 		}
 		if resp.GetTypeUrl() == req.GetTypeUrl() {
-			// Send ACK for the received nonce.
 			_ = stream.Send(&discovery.DiscoveryRequest{
 				Node:          req.Node,
 				TypeUrl:       req.TypeUrl,
@@ -271,7 +488,7 @@ func sendAndRecvADS(
 	}
 }
 
-func collectRouteConfig(snap *XdsSnapshot, rc *route.RouteConfiguration) {
+func collectRouteConfigMap(dst map[string][]RouteRule, rc *route.RouteConfiguration) {
 	for _, vh := range rc.GetVirtualHosts() {
 		var rules []RouteRule
 		for _, r := range vh.GetRoutes() {
@@ -313,16 +530,12 @@ func collectRouteConfig(snap *XdsSnapshot, rc *route.RouteConfiguration) {
 			if domain == "" {
 				continue
 			}
-			snap.RoutesByDomain[domain] = append(snap.RoutesByDomain[domain], rules...)
+			dst[domain] = append(dst[domain], rules...)
 		}
 	}
 }
 
-func collectCLA(snap *XdsSnapshot, cla *endpoint.ClusterLoadAssignment) {
-	clusterName := cla.GetClusterName()
-	if clusterName == "" {
-		return
-	}
+func decodeCLAEndpoints(cla *endpoint.ClusterLoadAssignment) []Endpoint {
 	var eps []Endpoint
 	for _, loc := range cla.GetEndpoints() {
 		for _, lb := range loc.GetLbEndpoints() {
@@ -343,7 +556,7 @@ func collectCLA(snap *XdsSnapshot, cla *endpoint.ClusterLoadAssignment) {
 			})
 		}
 	}
-	snap.EndpointsByCluster[clusterName] = eps
+	return eps
 }
 
 func normalizeADSTarget(raw string) string {
