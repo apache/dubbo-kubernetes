@@ -16,6 +16,12 @@
  */
 package org.apache.dubbo.sdk.agent.instrument;
 
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+
 import java.lang.instrument.ClassFileTransformer;
 import java.security.ProtectionDomain;
 import java.util.Collections;
@@ -26,9 +32,16 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Fail-open ClassFileTransformer identifying Apache Dubbo Triple, Dubbo 3.3+ xDS,
- * HTTP/1.2 transport, and gRPC xDS classes loaded in the target JVM.
+ * HTTP/1.2 transport, and gRPC xDS classes, and rewriting:
+ *  - org/apache/dubbo/xds/transport/XdsTransport: injects mTLS SslContext into
+ *    NettyChannelBuilder right after useTransportSecurity() for dubbod:26012.
+ *  - org/apache/dubbo/rpc/protocol/tri/TripleInvoker: registers runtime hook on doInvoke.
  */
 public final class TripleInstrumentationTransformer implements ClassFileTransformer {
+
+    private static final String XDS_TRANSPORT_CLASS = "org/apache/dubbo/xds/transport/XdsTransport";
+    private static final String TRIPLE_INVOKER_CLASS = "org/apache/dubbo/rpc/protocol/tri/TripleInvoker";
+    private static final String BRIDGE_INTERNAL_NAME = "org/apache/dubbo/sdk/agent/instrument/DubboSdkRuntimeBridge";
 
     private static final Map<String, String> TARGET_CAPABILITIES = createTargetCapabilities();
 
@@ -52,15 +65,97 @@ public final class TripleInstrumentationTransformer implements ClassFileTransfor
             Class<?> classBeingRedefined,
             ProtectionDomain protectionDomain,
             byte[] classfileBuffer) {
-        if (className != null) {
-            String capability = classifyTarget(className);
-            if (capability != null) {
-                observedTargetClasses.add(className);
-                detectedCapabilities.add(capability);
-            }
+        if (className == null) {
+            return null;
         }
-        // Fail-open pass-through unless bytecode rewriting is explicitly enabled.
+        String capability = classifyTarget(className);
+        if (capability != null) {
+            observedTargetClasses.add(className);
+            detectedCapabilities.add(capability);
+        }
+        if (classfileBuffer == null || classfileBuffer.length == 0) {
+            return null;
+        }
+        try {
+            if (XDS_TRANSPORT_CLASS.equals(className)) {
+                return rewriteXdsTransport(classfileBuffer);
+            }
+            if (TRIPLE_INVOKER_CLASS.equals(className)) {
+                return rewriteTripleInvoker(classfileBuffer);
+            }
+        } catch (Throwable ignored) {
+            // Fail-open: never break target JVM class loading.
+        }
         return null;
+    }
+
+    private static byte[] rewriteXdsTransport(byte[] classfileBuffer) {
+        ClassReader reader = new ClassReader(classfileBuffer);
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+        final boolean[] modified = {false};
+        ClassVisitor visitor = new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                if (!"connect".equals(name)) {
+                    return mv;
+                }
+                return new MethodVisitor(Opcodes.ASM9, mv) {
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean isInterface) {
+                        if ("useTransportSecurity".equals(mName) && mDesc.startsWith("()")) {
+                            super.visitMethodInsn(opcode, owner, mName, mDesc, isInterface);
+                            if (!mDesc.endsWith(")V")) {
+                                // Stack top holds the returned builder reference.
+                                super.visitInsn(Opcodes.DUP);
+                                super.visitMethodInsn(
+                                        Opcodes.INVOKESTATIC,
+                                        BRIDGE_INTERNAL_NAME,
+                                        "configureXdsTransportTls",
+                                        "(Ljava/lang/Object;)V",
+                                        false);
+                                modified[0] = true;
+                            }
+                            return;
+                        }
+                        super.visitMethodInsn(opcode, owner, mName, mDesc, isInterface);
+                    }
+                };
+            }
+        };
+        reader.accept(visitor, 0);
+        return modified[0] ? writer.toByteArray() : null;
+    }
+
+    private static byte[] rewriteTripleInvoker(byte[] classfileBuffer) {
+        ClassReader reader = new ClassReader(classfileBuffer);
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+        final boolean[] modified = {false};
+        ClassVisitor visitor = new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                if (!"doInvoke".equals(name) || (access & Opcodes.ACC_STATIC) != 0) {
+                    return mv;
+                }
+                return new MethodVisitor(Opcodes.ASM9, mv) {
+                    @Override
+                    public void visitCode() {
+                        super.visitCode();
+                        super.visitVarInsn(Opcodes.ALOAD, 0);
+                        super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                BRIDGE_INTERNAL_NAME,
+                                "onTripleInvokerObserved",
+                                "(Ljava/lang/Object;)V",
+                                false);
+                        modified[0] = true;
+                    }
+                };
+            }
+        };
+        reader.accept(visitor, 0);
+        return modified[0] ? writer.toByteArray() : null;
     }
 
     public static String classifyTarget(String internalClassName) {
