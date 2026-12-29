@@ -32,6 +32,7 @@ import (
 	"github.com/apache/dubbo-kubernetes/pkg/config/constants"
 	"github.com/apache/dubbo-kubernetes/pkg/log"
 	"github.com/apache/dubbo-kubernetes/pkg/sleep"
+	"github.com/fsnotify/fsnotify"
 )
 
 const (
@@ -44,12 +45,21 @@ func (s *Server) initFileCertificateWatches(tlsOptions TLSOptions) error {
 	if err := s.dubbodCertBundleWatcher.SetFromFilesAndNotify(tlsOptions.KeyFile, tlsOptions.CertFile, tlsOptions.CaCertFile); err != nil {
 		return fmt.Errorf("set keyCertBundle failed: %v", err)
 	}
-	// TODO: Setup watcher for root and restart server if it changes.
-	for _, file := range []string{tlsOptions.CertFile, tlsOptions.KeyFile} {
+	watchedFiles := []string{tlsOptions.CertFile, tlsOptions.KeyFile}
+	if tlsOptions.CaCertFile != "" {
+		watchedFiles = append(watchedFiles, tlsOptions.CaCertFile)
+	}
+	for _, file := range watchedFiles {
 		log.Infof("adding watcher for certificate %s", file)
 		if err := s.fileWatcher.Add(file); err != nil {
 			return fmt.Errorf("could not watch %v: %v", file, err)
 		}
+	}
+	var rootEvents <-chan fsnotify.Event
+	var rootErrors <-chan error
+	if tlsOptions.CaCertFile != "" {
+		rootEvents = s.fileWatcher.Events(tlsOptions.CaCertFile)
+		rootErrors = s.fileWatcher.Errors(tlsOptions.CaCertFile)
 	}
 	s.addStartFunc("certificate rotation", func(stop <-chan struct{}) error {
 		go func() {
@@ -69,10 +79,17 @@ func (s *Server) initFileCertificateWatches(tlsOptions TLSOptions) error {
 					if keyCertTimerC == nil {
 						keyCertTimerC = time.After(watchDebounceDelay)
 					}
+				case <-rootEvents:
+					log.Infof("root certificate %s updated, scheduling bundle reload", tlsOptions.CaCertFile)
+					if keyCertTimerC == nil {
+						keyCertTimerC = time.After(watchDebounceDelay)
+					}
 				case err := <-s.fileWatcher.Errors(tlsOptions.CertFile):
 					log.Errorf("error watching %v: %v", tlsOptions.CertFile, err)
 				case err := <-s.fileWatcher.Errors(tlsOptions.KeyFile):
 					log.Errorf("error watching %v: %v", tlsOptions.KeyFile, err)
+				case err := <-rootErrors:
+					log.Errorf("error watching %v: %v", tlsOptions.CaCertFile, err)
 				case <-stop:
 					return
 				}

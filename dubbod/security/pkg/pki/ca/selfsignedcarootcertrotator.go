@@ -17,12 +17,15 @@
 package ca
 
 import (
+	"context"
 	"math/rand"
 	"time"
 
 	"github.com/apache/dubbo-kubernetes/dubbod/security/pkg/k8s/controller"
+	"github.com/apache/dubbo-kubernetes/dubbod/security/pkg/pki/util"
 	certutil "github.com/apache/dubbo-kubernetes/dubbod/security/pkg/util"
 	"github.com/apache/dubbo-kubernetes/pkg/log"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 )
 
@@ -89,7 +92,7 @@ func (rotator *SelfSignedCARootCertRotator) Run(stopCh chan struct{}) {
 		select {
 		case <-ticker.C:
 			rootCertRotatorLog.Info("Check and rotate root cert.")
-			// TODO rotator.checkAndRotateRootCert()
+			rotator.checkAndRotateRootCert()
 		case _, ok := <-stopCh:
 			if !ok {
 				rootCertRotatorLog.Info("Received stop signal, so stop the root cert rotator.")
@@ -100,4 +103,75 @@ func (rotator *SelfSignedCARootCertRotator) Run(stopCh chan struct{}) {
 			}
 		}
 	}
+}
+
+func (rotator *SelfSignedCARootCertRotator) checkAndRotateRootCert() {
+	if rotator.config == nil || rotator.config.client == nil {
+		return
+	}
+	secret, err := rotator.config.client.Secrets(rotator.config.caStorageNamespace).Get(
+		context.Background(), rotator.config.secretName, metav1.GetOptions{})
+	if err != nil {
+		rootCertRotatorLog.Errorf("failed to fetch CA secret %s/%s for root cert rotation: %v",
+			rotator.config.caStorageNamespace, rotator.config.secretName, err)
+		return
+	}
+	caCertBytes := secret.Data[CACertFile]
+	if len(caCertBytes) == 0 {
+		rootCertRotatorLog.Warnf("CA secret %s/%s missing %s, skipping rotation",
+			rotator.config.caStorageNamespace, rotator.config.secretName, CACertFile)
+		return
+	}
+
+	if rotator.config.certInspector != nil {
+		waitTime, waitErr := rotator.config.certInspector.GetWaitTime(caCertBytes, time.Now())
+		if waitErr == nil && waitTime > 0 {
+			rootCertRotatorLog.Debugf("Root cert does not need rotation yet (wait=%v)", waitTime)
+			return
+		}
+	}
+
+	ttl := rotator.config.caCertTTL
+	if ttl <= 0 {
+		ttl = 365 * 24 * time.Hour
+	}
+	pemCert, pemKey, err := util.GenCertKeyFromOptions(util.CertOptions{
+		TTL:          ttl,
+		Org:          rotator.config.org,
+		IsCA:         true,
+		IsSelfSigned: true,
+		RSAKeySize:   2048,
+		IsDualUse:    rotator.config.dualUse,
+	})
+	if err != nil {
+		rootCertRotatorLog.Errorf("failed to generate rotated self-signed root cert: %v", err)
+		return
+	}
+
+	updated := secret.DeepCopy()
+	if updated.Data == nil {
+		updated.Data = map[string][]byte{}
+	}
+	updated.Data[CACertFile] = pemCert
+	updated.Data[CAPrivateKeyFile] = pemKey
+	if _, err := rotator.config.client.Secrets(rotator.config.caStorageNamespace).Update(
+		context.Background(), updated, metav1.UpdateOptions{}); err != nil {
+		rootCertRotatorLog.Errorf("failed to persist rotated CA secret %s/%s: %v",
+			rotator.config.caStorageNamespace, rotator.config.secretName, err)
+		return
+	}
+
+	if rotator.ca != nil && rotator.ca.GetCAKeyCertBundle() != nil {
+		if err := rotator.ca.GetCAKeyCertBundle().VerifyAndSetAll(pemCert, pemKey, nil, pemCert, nil); err != nil {
+			rootCertRotatorLog.Errorf("failed to update CA key/cert bundle after rotation: %v", err)
+			return
+		}
+	}
+	if rotator.onRootCertUpdate != nil {
+		if err := rotator.onRootCertUpdate(); err != nil {
+			rootCertRotatorLog.Errorf("onRootCertUpdate callback failed: %v", err)
+		}
+	}
+	rootCertRotatorLog.Infof("Rotated self-signed root certificate in %s/%s",
+		rotator.config.caStorageNamespace, rotator.config.secretName)
 }
