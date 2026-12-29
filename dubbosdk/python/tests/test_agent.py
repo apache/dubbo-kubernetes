@@ -264,6 +264,61 @@ class DubboSdkAgentPythonTest(unittest.TestCase):
             agent.close()
         self.assertIsNone(DubboSdkAgent.get_instance())
 
+    def test_dubbo_hook_patches_triple_client_with_xds_endpoint_and_ssl_context(self) -> None:
+        from types import SimpleNamespace
+        from dubbo_sdk_agent import Endpoint, RouteRule, XdsSnapshot, patch_triple_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_path = Path(tmp) / "cert-chain.pem"
+            key_path = Path(tmp) / "key.pem"
+            root_path = Path(tmp) / "root-cert.pem"
+            subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "ec",
+                    "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-nodes", "-keyout", str(key_path), "-out", str(cert_path),
+                    "-days", "1", "-subj", "/CN=py-hook-test",
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            shutil.copyfile(cert_path, root_path)
+
+            agent = DubboSdkAgent.start_fail_open(
+                {
+                    "XDS_ADDRESS": "dubbod.dubbo-system.svc:26012",
+                    "DUBBO_CERT_CHAIN": str(cert_path),
+                    "DUBBO_PRIVATE_KEY": str(key_path),
+                    "DUBBO_CA_ROOT_CERT": str(root_path),
+                },
+                start_background_loops=False,
+            )
+            assert agent is not None
+            try:
+                agent.xds_client.update_snapshot(
+                    XdsSnapshot(
+                        version="v3",
+                        routes_by_domain={
+                            "order.shop.svc.cluster.local:50051": [RouteRule("/", "c1", 100)]
+                        },
+                        endpoints_by_cluster={"c1": [Endpoint("10.30.0.9", 50051, 1, True)]},
+                    )
+                )
+
+                class MockTripleClient:
+                    def __init__(self, url: str, ssl_context: object = None) -> None:
+                        self.url = url
+                        self.ssl_context = ssl_context
+
+                mock_mod = SimpleNamespace(TripleClient=MockTripleClient)
+                self.assertTrue(patch_triple_module(mock_mod, DubboSdkAgent.get_instance))
+                cli = MockTripleClient("https://order.shop.svc.cluster.local:50051/OrderService/Create")
+                self.assertEqual(cli.url, "https://10.30.0.9:50051/OrderService/Create")
+                self.assertIs(cli.ssl_context, agent.get_ssl_context())
+            finally:
+                agent.close()
+
 
 if __name__ == "__main__":
     unittest.main()

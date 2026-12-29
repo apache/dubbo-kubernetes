@@ -16,6 +16,7 @@
 from .agent import DubboSdkAgent
 from .bootstrap import BootstrapConfig
 from .cert_manager import CertificateManager
+from .dubbo_hook import patch_triple_module, resolve_triple_target
 from .sdk_detector import SdkDetector
 from .xds_client import Endpoint, RouteRule, TripleXdsClient, XdsSnapshot
 
@@ -28,4 +29,6 @@ __all__ = [
     "SdkDetector",
     "TripleXdsClient",
     "XdsSnapshot",
+    "patch_triple_module",
+    "resolve_triple_target",
 ]

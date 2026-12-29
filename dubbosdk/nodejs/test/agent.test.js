@@ -25,8 +25,9 @@ const test = require('node:test');
 
 const { loadBootstrapConfig } = require('../lib/bootstrap');
 const { CertificateManager } = require('../lib/cert_manager');
-const { TripleXdsClient } = require('../lib/xds_client');
+const { TripleXdsClient, XdsSnapshot } = require('../lib/xds_client');
 const { DubboSdkAgent } = require('../lib/agent');
+const { wrapDubboNodeExports } = require('../lib/dubbo_hook');
 const proto = require('../lib/proto_wire');
 
 test('loads bootstrap JSON and env overrides', () => {
@@ -240,4 +241,55 @@ test('agent boots fail-open, detects @apachedubbo packages, and cleans up global
     agent.close();
   }
   assert.equal(globalThis.__DUBBO_SDK_AGENT__, undefined);
+});
+
+test('dubbo_hook wraps @apachedubbo/dubbo-node createDubboTransport with xDS endpoint and mTLS', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dubbo-node-hook-'));
+  try {
+    const certPath = path.join(dir, 'cert-chain.pem');
+    const keyPath = path.join(dir, 'key.pem');
+    const rootPath = path.join(dir, 'root-cert.pem');
+    execFileSync('openssl', [
+      'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+      '-nodes', '-keyout', keyPath, '-out', certPath, '-days', '1', '-subj', '/CN=node-hook-test',
+    ], { stdio: 'ignore' });
+    fs.copyFileSync(certPath, rootPath);
+
+    const agent = DubboSdkAgent.startFailOpen({
+      XDS_ADDRESS: 'dubbod.dubbo-system.svc:26012',
+      DUBBO_CERT_CHAIN: certPath,
+      DUBBO_PRIVATE_KEY: keyPath,
+      DUBBO_CA_ROOT_CERT: rootPath,
+    }, false);
+    assert.ok(agent);
+    try {
+      agent.xdsClient.updateSnapshot(new XdsSnapshot(
+        'v1',
+        { 'order.shop.svc.cluster.local:50051': [{ pathPrefix: '/', clusterName: 'c1', weight: 100 }] },
+        { c1: [{ host: '10.20.0.8', port: 50051, weight: 1, healthy: true }] },
+      ));
+
+      let capturedOptions = null;
+      const mockDubboNode = {
+        createDubboTransport(opts) {
+          capturedOptions = opts;
+          return { transport: true, opts };
+        },
+      };
+      const wrapped = wrapDubboNodeExports(mockDubboNode, () => agent);
+      wrapped.createDubboTransport({
+        baseUrl: 'https://order.shop.svc.cluster.local:50051',
+        httpVersion: '2',
+      });
+      assert.ok(capturedOptions);
+      assert.equal(capturedOptions.baseUrl, 'https://10.20.0.8:50051');
+      assert.ok(capturedOptions.nodeOptions.ca);
+      assert.ok(capturedOptions.nodeOptions.cert);
+      assert.ok(capturedOptions.nodeOptions.key);
+    } finally {
+      agent.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
