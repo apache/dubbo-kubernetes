@@ -124,19 +124,9 @@ func GenerateBootstrap(opts GenerateBootstrapOptions) (*Bootstrap, error) {
 		serverURI = fmt.Sprintf("unix://%s", absPath)
 		channelCreds = []ChannelCreds{{Type: "insecure"}}
 	} else if opts.CertDir != "" {
-		refresh, err := protomarshal.Marshal(durationpb.New(15 * time.Minute))
-		if err != nil {
-			return nil, err
-		}
-		channelCreds = []ChannelCreds{{
-			Type: "tls",
-			Config: FileWatcherCertProviderConfig{
-				PrivateKeyFile:    path.Join(opts.CertDir, "key.pem"),
-				CertificateFile:   path.Join(opts.CertDir, "cert-chain.pem"),
-				CACertificateFile: path.Join(opts.CertDir, "root-cert.pem"),
-				RefreshDuration:   refresh,
-			},
-		}}
+		// Standard gRPC/Dubbo xDS bootstrap contract requires empty config for "tls"
+		// channel_creds; file_watcher credentials are supplied under certificate_providers["default"].
+		channelCreds = []ChannelCreds{{Type: "tls"}}
 	}
 
 	bootstrap := Bootstrap{

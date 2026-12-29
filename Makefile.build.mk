@@ -38,7 +38,7 @@ docker-dubbod: ## Build a local Linux dubbod image (REPO=/TAG=; BUILD_ALL=false 
 	docker build --platform linux/$(GOARCH) $(if $(DUBBOD_BASE_IMAGE),--build-arg BASE_IMAGE=$(DUBBOD_BASE_IMAGE)) -f dubbod/discovery/docker/dockerfile.dubbod -t $(IMAGE) $(DOCKER_DIR)
 
 .PHONY: test-dubbosdk
-test-dubbosdk: test-dubbosdk-java test-dubbosdk-nodejs test-dubbosdk-golang test-dubbosdk-rust ## Run unit tests for all dubbosdk SDKs.
+test-dubbosdk: test-dubbosdk-java test-dubbosdk-nodejs test-dubbosdk-python test-dubbosdk-golang test-dubbosdk-rust ## Run unit tests for all dubbosdk SDKs.
 
 .PHONY: test-dubbosdk-java
 test-dubbosdk-java: ## Run unit tests for Java dubbosdk.
@@ -47,6 +47,10 @@ test-dubbosdk-java: ## Run unit tests for Java dubbosdk.
 .PHONY: test-dubbosdk-nodejs
 test-dubbosdk-nodejs: ## Run unit tests for Node.js dubbosdk.
 	node --test dubbosdk/nodejs/test/*.test.js
+
+.PHONY: test-dubbosdk-python
+test-dubbosdk-python: ## Run unit tests for Python dubbosdk.
+	PYTHONPATH=dubbosdk/python python3 -m unittest discover -s dubbosdk/python/tests -p 'test_*.py'
 
 .PHONY: test-dubbosdk-golang
 test-dubbosdk-golang: ## Run unit tests for Golang dubbosdk.
@@ -58,10 +62,11 @@ test-dubbosdk-rust: ## Run unit tests for Rust dubbosdk.
 
 .PHONY: build-dubbosdk
 build-dubbosdk: ## Build unified dubbosdk runtime artifacts into bin/dubbosdk/.
-	mkdir -p $(BIN_DIR)/dubbosdk/java $(BIN_DIR)/dubbosdk/nodejs
+	mkdir -p $(BIN_DIR)/dubbosdk/java $(BIN_DIR)/dubbosdk/nodejs $(BIN_DIR)/dubbosdk/python
 	mvn -f dubbosdk/java/pom.xml -B package
 	cp dubbosdk/java/target/dubbo-sdk-agent.jar $(BIN_DIR)/dubbosdk/java/dubbo-sdk-agent.jar
 	cp -r dubbosdk/nodejs/package.json dubbosdk/nodejs/preload.js dubbosdk/nodejs/lib $(BIN_DIR)/dubbosdk/nodejs/
+	cp -r dubbosdk/python/sitecustomize.py dubbosdk/python/dubbo_sdk_agent $(BIN_DIR)/dubbosdk/python/
 
 .PHONY: docker-dubbosdk
 docker-dubbosdk: ## Build the unified initContainer image for dubbosdk (REPO=/TAG=).

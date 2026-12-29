@@ -144,10 +144,27 @@ test('syncs Triple xDS snapshot and selects weighted healthy endpoints', async (
   }
 });
 
-test('agent boots fail-open and cleans up global bridge', () => {
+test('agent boots fail-open, detects @apachedubbo packages, and cleans up global bridge', () => {
   const agent = DubboSdkAgent.startFailOpen({ XDS_ADDRESS: 'dubbod.dubbo-system.svc:26012' }, false);
   assert.ok(agent);
   assert.equal(globalThis.__DUBBO_SDK_AGENT__, agent);
-  agent.close();
+  try {
+    try {
+      require('@apachedubbo/dubbo-node');
+    } catch (_) {
+      // Package does not need to be installed for Module._load observation.
+    }
+    try {
+      require('@apachedubbo/dubbo/protocol-triple');
+    } catch (_) {
+      // Expected in standalone unit test.
+    }
+    assert.ok(agent.getObservedModules().includes('@apachedubbo/dubbo-node'));
+    assert.ok(agent.getObservedModules().includes('@apachedubbo/dubbo/protocol-triple'));
+    assert.ok(agent.getDetectedCapabilities().includes('dubbo-js-node'));
+    assert.ok(agent.getDetectedCapabilities().includes('dubbo-js-triple'));
+  } finally {
+    agent.close();
+  }
   assert.equal(globalThis.__DUBBO_SDK_AGENT__, undefined);
 });

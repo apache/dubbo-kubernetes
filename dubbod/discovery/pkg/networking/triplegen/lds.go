@@ -26,7 +26,6 @@ import (
 	"github.com/apache/dubbo-kubernetes/dubbod/discovery/pkg/model"
 	"github.com/apache/dubbo-kubernetes/dubbod/discovery/pkg/networking/util"
 	"github.com/apache/dubbo-kubernetes/dubbod/discovery/pkg/util/protoconv"
-	"github.com/apache/dubbo-kubernetes/pkg/config/constants"
 	"github.com/apache/dubbo-kubernetes/pkg/config/host"
 	"github.com/apache/dubbo-kubernetes/pkg/util/sets"
 	"github.com/apache/dubbo-kubernetes/pkg/wellknown"
@@ -36,10 +35,7 @@ import (
 	hcmv1 "github.com/dubml/xds-api/extensions/filters/v1/network/http_connection_manager"
 	listener "github.com/dubml/xds-api/listener/v1"
 	discovery "github.com/dubml/xds-api/service/discovery/v1"
-	"google.golang.org/protobuf/types/known/structpb"
 )
-
-const TelemetryHTTPFilterName = "dubbo.filters.http.telemetry"
 
 type listenerNames map[string]listenerName
 
@@ -371,53 +367,5 @@ func buildOutboundHTTPFilters(node *model.Proxy, push *model.PushContext) []*hcm
 			TypedConfig: protoconv.MessageToAny(&routerv1.Router{}),
 		},
 	}
-	telFilter := buildTelemetryHTTPFilter(node, push)
-	if telFilter == nil {
-		return []*hcmv1.HttpFilter{routerFilter}
-	}
-	return []*hcmv1.HttpFilter{telFilter, routerFilter}
-}
-
-func buildTelemetryHTTPFilter(node *model.Proxy, push *model.PushContext) *hcmv1.HttpFilter {
-	if push == nil {
-		return nil
-	}
-	effective := push.TelemetryForProxy(node)
-	if !effective.HasAnyConfig() {
-		return nil
-	}
-	policy := effective.ToPolicy(constants.DubboSystemNamespace)
-	fields := map[string]any{
-		"tracing_enabled": policy.TracingEnabled,
-		"metrics_enabled": policy.MetricsEnabled,
-		"logging_enabled": policy.LoggingEnabled,
-		"sampling_ratio":  policy.SamplingRatio,
-	}
-	if policy.OTLPEndpoint != "" {
-		fields["otlp_endpoint"] = policy.OTLPEndpoint
-	}
-	if policy.OTLPLogsEndpoint != "" {
-		fields["otlp_logs_endpoint"] = policy.OTLPLogsEndpoint
-	}
-	if policy.MetricsProvider != "" {
-		fields["metrics_provider"] = policy.MetricsProvider
-	}
-	if len(policy.ResourceAttributes) > 0 {
-		attrs := make(map[string]any, len(policy.ResourceAttributes))
-		for k, v := range policy.ResourceAttributes {
-			attrs[k] = v
-		}
-		fields["resource_attributes"] = attrs
-	}
-	st, err := structpb.NewStruct(fields)
-	if err != nil {
-		log.Warnf("buildTelemetryHTTPFilter: failed to build telemetry struct: %v", err)
-		return nil
-	}
-	return &hcmv1.HttpFilter{
-		Name: TelemetryHTTPFilterName,
-		ConfigType: &hcmv1.HttpFilter_TypedConfig{
-			TypedConfig: protoconv.MessageToAny(st),
-		},
-	}
+	return []*hcmv1.HttpFilter{routerFilter}
 }

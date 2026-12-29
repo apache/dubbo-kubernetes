@@ -75,7 +75,7 @@ public final class DubboSdkAgent implements Closeable {
             if (inst != null) {
                 inst.addTransformer(transformer, true);
             }
-            DubboSdkRuntimeBridge.install(xdsClient, certManager);
+            DubboSdkRuntimeBridge.install(xdsClient, certManager, transformer);
 
             if (startBackgroundLoops) {
                 if (certManager != null) {

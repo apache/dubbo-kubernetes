@@ -49,8 +49,17 @@ class DubboSdkAgentTest {
             assertEquals("10.1.0.5:50051", ep.get().address());
 
             TripleInstrumentationTransformer transformer = agent.getTransformer();
-            assertNull(transformer.transform(null, "org/apache/dubbo/rpc/protocol/tri/TripleProtocol", null, null, new byte[0]));
-            assertTrue(transformer.getObservedTargetClasses().contains("org/apache/dubbo/rpc/protocol/tri/TripleProtocol"));
+            assertNull(transformer.transform(null, "org/apache/dubbo/rpc/protocol/tri/TripleInvoker", null, null, new byte[0]));
+            assertNull(transformer.transform(null, "org/apache/dubbo/xds/bootstrap/Bootstrapper", null, null, new byte[0]));
+            assertNull(transformer.transform(null, "org/apache/dubbo/remoting/http12/h2/Http2ServerChannelObserver", null, null, new byte[0]));
+            assertNull(transformer.transform(null, "com/example/UnrelatedService", null, null, new byte[0]));
+            assertTrue(transformer.getObservedTargetClasses().contains("org/apache/dubbo/rpc/protocol/tri/TripleInvoker"));
+            assertTrue(transformer.getObservedTargetClasses().contains("org/apache/dubbo/xds/bootstrap/Bootstrapper"));
+            assertTrue(transformer.getObservedTargetClasses().contains("org/apache/dubbo/remoting/http12/h2/Http2ServerChannelObserver"));
+            assertFalse(transformer.getObservedTargetClasses().contains("com/example/UnrelatedService"));
+            assertTrue(DubboSdkRuntimeBridge.getDetectedCapabilities().contains("dubbo-triple"));
+            assertTrue(DubboSdkRuntimeBridge.getDetectedCapabilities().contains("dubbo-xds"));
+            assertTrue(DubboSdkRuntimeBridge.getDetectedCapabilities().contains("dubbo-http12"));
         } finally {
             agent.close();
         }
