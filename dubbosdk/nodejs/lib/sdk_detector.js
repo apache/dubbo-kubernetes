@@ -16,7 +16,11 @@
 'use strict';
 
 const Module = require('node:module');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { wrapDubboNodeExports } = require('./dubbo_hook');
+
+let esmLoaderRegistered = false;
 
 const TARGET_CAPABILITIES = [
   ['@apachedubbo/dubbo/protocol-triple', 'dubbo-js-triple'],
@@ -82,6 +86,34 @@ class SdkDetector {
       }
       return loaded;
     };
+
+    this._wrapExportsFn = function dubboSdkWrapExports(exportsObj, moduleName) {
+      try {
+        self.observe(moduleName || '@apachedubbo/dubbo-node');
+      } catch (_) {
+        // Fail-open observation.
+      }
+      try {
+        return wrapDubboNodeExports(exportsObj, () => globalThis.__DUBBO_SDK_AGENT__);
+      } catch (_) {
+        return exportsObj;
+      }
+    };
+    globalThis.__DUBBO_SDK_WRAP_EXPORTS__ = this._wrapExportsFn;
+
+    if (
+      !esmLoaderRegistered &&
+      typeof Module.register === 'function' &&
+      process.env.DUBBO_SDK_AGENT_DISABLE_ESM_HOOK !== 'true'
+    ) {
+      try {
+        Module.register(pathToFileURL(path.join(__dirname, 'esm_loader.mjs')));
+        esmLoaderRegistered = true;
+      } catch (_) {
+        // Fail-open on runtimes disallowing ESM customization hooks.
+      }
+    }
+
     this._installed = true;
   }
 
@@ -93,6 +125,10 @@ class SdkDetector {
       Module._load = this._originalLoad;
       this._originalLoad = null;
     }
+    if (globalThis.__DUBBO_SDK_WRAP_EXPORTS__ === this._wrapExportsFn) {
+      delete globalThis.__DUBBO_SDK_WRAP_EXPORTS__;
+    }
+    this._wrapExportsFn = null;
     this._installed = false;
   }
 

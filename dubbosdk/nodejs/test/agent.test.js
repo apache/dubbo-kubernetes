@@ -283,12 +283,137 @@ test('dubbo_hook wraps @apachedubbo/dubbo-node createDubboTransport with xDS end
       });
       assert.ok(capturedOptions);
       assert.equal(capturedOptions.baseUrl, 'https://10.20.0.8:50051');
+      assert.equal(capturedOptions.nodeOptions.servername, 'order.shop.svc.cluster.local');
       assert.ok(capturedOptions.nodeOptions.ca);
       assert.ok(capturedOptions.nodeOptions.cert);
       assert.ok(capturedOptions.nodeOptions.key);
     } finally {
       agent.close();
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('dubbo_hook wraps createTripleTransport with per-request LB, SNI preservation, and ESM import', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dubbo-node-esm-'));
+  try {
+    const certPath = path.join(dir, 'cert-chain.pem');
+    const keyPath = path.join(dir, 'key.pem');
+    const rootPath = path.join(dir, 'root-cert.pem');
+    execFileSync('openssl', [
+      'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+      '-nodes', '-keyout', keyPath, '-out', certPath, '-days', '1', '-subj', '/CN=node-esm-test',
+    ], { stdio: 'ignore' });
+    fs.copyFileSync(certPath, rootPath);
+
+    const agent = DubboSdkAgent.startFailOpen({
+      XDS_ADDRESS: 'dubbod.dubbo-system.svc:26012',
+      DUBBO_CERT_CHAIN: certPath,
+      DUBBO_PRIVATE_KEY: keyPath,
+      DUBBO_CA_ROOT_CERT: rootPath,
+    }, false);
+    assert.ok(agent);
+    try {
+      agent.xdsClient.updateSnapshot(new XdsSnapshot(
+        'v2',
+        { 'order.shop.svc.cluster.local:50051': [{ pathPrefix: '/', clusterName: 'c1', weight: 100 }] },
+        {
+          c1: [
+            { host: '10.20.0.1', port: 50051, weight: 1, healthy: true },
+            { host: '10.20.0.2', port: 50051, weight: 1, healthy: true },
+          ],
+        },
+      ));
+
+      const seenUrls = [];
+      let closedCount = 0;
+      const mockExports = {
+        createTripleTransport(opts) {
+          return {
+            async unary() {
+              seenUrls.push({ baseUrl: opts.baseUrl, servername: opts.nodeOptions && opts.nodeOptions.servername });
+              return { ok: true };
+            },
+            async stream() { return { ok: true }; },
+            close() { closedCount++; },
+          };
+        },
+      };
+      const wrapped = wrapDubboNodeExports(mockExports, () => agent);
+      const transport = wrapped.createTripleTransport({
+        baseUrl: 'https://order.shop.svc.cluster.local:50051',
+      });
+      transport.unary({ typeName: 'org.apache.dubbo.OrderService' }, { name: 'Create' });
+      transport.unary({ typeName: 'org.apache.dubbo.OrderService' }, { name: 'Create' });
+      transport.close();
+
+      assert.equal(seenUrls.length, 2);
+      const uniqueHosts = new Set(seenUrls.map((x) => x.baseUrl));
+      assert.equal(uniqueHosts.size, 2, 'expected round-robin across both EDS endpoints');
+      for (const item of seenUrls) {
+        assert.equal(item.servername, 'order.shop.svc.cluster.local');
+      }
+      assert.ok(closedCount >= 2, 'expected close() to close all cached transports');
+    } finally {
+      agent.close();
+    }
+
+    // Verify real ESM `import { createTripleTransport } from '@apachedubbo/dubbo-node'`
+    // via preload.js (which registers esm_loader.mjs via Module.register).
+    const pkgDir = path.join(dir, 'node_modules', '@apachedubbo', 'dubbo-node');
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({
+      name: '@apachedubbo/dubbo-node',
+      type: 'module',
+      exports: './index.mjs',
+    }));
+    fs.writeFileSync(path.join(pkgDir, 'index.mjs'), `
+export function createTripleTransport(opts) {
+  return { opts };
+}
+export function createGrpcTransport(opts) {
+  return { opts };
+}
+export const helperValue = 'preserved-export';
+`);
+    const appFile = path.join(dir, 'app.mjs');
+    fs.writeFileSync(appFile, `
+import { createTripleTransport, helperValue } from '@apachedubbo/dubbo-node';
+const agent = globalThis.__DUBBO_SDK_AGENT__;
+agent.xdsClient.updateSnapshot(new (agent.xdsClient.snapshot.constructor)(
+  'v1',
+  { 'order.shop.svc.cluster.local:50051': [{ pathPrefix: '/', clusterName: 'c1', weight: 100 }] },
+  { c1: [{ host: '10.99.0.7', port: 50051, weight: 1, healthy: true }] },
+));
+const res = createTripleTransport({ baseUrl: 'https://order.shop.svc.cluster.local:50051' });
+console.log(JSON.stringify({
+  baseUrl: res.opts.baseUrl,
+  servername: res.opts.nodeOptions?.servername,
+  hasCa: Boolean(res.opts.nodeOptions?.ca),
+  helperValue,
+  caps: agent.getDetectedCapabilities(),
+}));
+agent.close();
+`);
+    const preloadPath = path.resolve(__dirname, '..', 'preload.js');
+    const out = execFileSync(process.execPath, ['--require', preloadPath, appFile], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        XDS_ADDRESS: '127.0.0.1:1',
+        DUBBO_CERT_CHAIN: certPath,
+        DUBBO_PRIVATE_KEY: keyPath,
+        DUBBO_CA_ROOT_CERT: rootPath,
+      },
+      encoding: 'utf8',
+    }).trim();
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.baseUrl, 'https://10.99.0.7:50051');
+    assert.equal(parsed.servername, 'order.shop.svc.cluster.local');
+    assert.equal(parsed.hasCa, true);
+    assert.equal(parsed.helperValue, 'preserved-export');
+    assert.ok(parsed.caps.includes('dubbo-js-node'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

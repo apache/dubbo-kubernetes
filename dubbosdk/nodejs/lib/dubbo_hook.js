@@ -17,11 +17,20 @@
 
 const WRAPPED_SYMBOL = Symbol.for('dubbo.sdk.agent.wrapped');
 
+const TARGET_TRANSPORT_FNS = [
+  'createTripleTransport',
+  'createGrpcTransport',
+  'createHttpTransport',
+  'createGrpcWebTransport',
+  'createDubboTransport',
+];
+
 /**
- * Resolves a Dubbo-js transport option's baseUrl through the active xDS snapshot
+ * Resolves a Dubbo-js transport option's baseUrl through the active xDS snapshot,
+ * preserves TLS SNI (servername) when rewriting a hostname to an endpoint IP,
  * and injects workload mTLS credentials (ca/cert/key) into nodeOptions when present.
  */
-function enhanceTransportOptions(options, agentProvider) {
+function enhanceTransportOptions(options, agentProvider, methodPath = '/') {
   if (!options || typeof options !== 'object') {
     return options;
   }
@@ -31,77 +40,189 @@ function enhanceTransportOptions(options, agentProvider) {
   }
 
   const next = { ...options };
+  let originalHostname = null;
+  let rewrittenHost = false;
+
   if (typeof next.baseUrl === 'string' && next.baseUrl) {
     try {
       const parsed = new URL(next.baseUrl);
+      originalHostname = parsed.hostname;
       const domain = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+      const lookupPath = methodPath && methodPath !== '/' ? methodPath : (parsed.pathname || '/');
       const ep =
-        agent.resolveEndpoint(domain, parsed.pathname || '/') ||
-        agent.resolveEndpoint(parsed.hostname, parsed.pathname || '/');
+        agent.resolveEndpoint(domain, lookupPath) ||
+        agent.resolveEndpoint(parsed.hostname, lookupPath);
       if (ep && ep.host && ep.port) {
         const rewritten = new URL(parsed.toString());
         rewritten.hostname = ep.host;
         rewritten.port = String(ep.port);
         next.baseUrl = rewritten.toString().replace(/\/+$/, '');
+        rewrittenHost = ep.host !== originalHostname;
       }
     } catch (_) {
       // Fail-open on non-standard baseUrl strings.
     }
   }
 
+  const isHttps = typeof next.baseUrl === 'string' && next.baseUrl.startsWith('https://');
   const tlsOpts = typeof agent.getTlsOptions === 'function' ? agent.getTlsOptions() : null;
-  if (tlsOpts && typeof next.baseUrl === 'string' && next.baseUrl.startsWith('https://')) {
+  if (isHttps && (tlsOpts || rewrittenHost)) {
     const existingNodeOpts =
       next.nodeOptions && typeof next.nodeOptions === 'object' ? { ...next.nodeOptions } : {};
-    if (!existingNodeOpts.ca && tlsOpts.ca) existingNodeOpts.ca = tlsOpts.ca;
-    if (!existingNodeOpts.cert && tlsOpts.cert) existingNodeOpts.cert = tlsOpts.cert;
-    if (!existingNodeOpts.key && tlsOpts.key) existingNodeOpts.key = tlsOpts.key;
+    if (rewrittenHost && originalHostname && !existingNodeOpts.servername) {
+      existingNodeOpts.servername = originalHostname;
+    }
+    if (tlsOpts) {
+      if (!existingNodeOpts.ca && tlsOpts.ca) existingNodeOpts.ca = tlsOpts.ca;
+      if (!existingNodeOpts.cert && tlsOpts.cert) existingNodeOpts.cert = tlsOpts.cert;
+      if (!existingNodeOpts.key && tlsOpts.key) existingNodeOpts.key = tlsOpts.key;
+    }
     next.nodeOptions = existingNodeOpts;
   }
+
   return next;
 }
 
+function deriveMethodPath(service, method) {
+  if (service && typeof service.typeName === 'string' && method && typeof method.name === 'string') {
+    return `/${service.typeName}/${method.name}`;
+  }
+  return '/';
+}
+
+function getCertGeneration(agent) {
+  if (agent && agent.certManager && typeof agent.certManager.reloadCount === 'number') {
+    return agent.certManager.reloadCount;
+  }
+  return 0;
+}
+
+function wrapTransportFactory(orig, agentProvider) {
+  const wrapped = function dubboSdkWrappedTransport(options, ...rest) {
+    const enhanced = enhanceTransportOptions(options, agentProvider, '/');
+    const initial = orig.call(this, enhanced, ...rest);
+
+    if (
+      !initial ||
+      typeof initial !== 'object' ||
+      (typeof initial.unary !== 'function' && typeof initial.stream !== 'function')
+    ) {
+      return initial;
+    }
+
+    const agentAtCreate = typeof agentProvider === 'function' ? agentProvider() : agentProvider;
+    const pool = new Map();
+    const initialKey = `${enhanced && enhanced.baseUrl ? enhanced.baseUrl : ''}|${getCertGeneration(agentAtCreate)}`;
+    pool.set(initialKey, initial);
+
+    const resolveTransport = (service, method) => {
+      const agent = typeof agentProvider === 'function' ? agentProvider() : agentProvider;
+      if (!agent) {
+        return initial;
+      }
+      const methodPath = deriveMethodPath(service, method);
+      const nextOpts = enhanceTransportOptions(options, agent, methodPath);
+      const key = `${nextOpts && nextOpts.baseUrl ? nextOpts.baseUrl : ''}|${getCertGeneration(agent)}`;
+      let target = pool.get(key);
+      if (!target) {
+        target = orig.call(this, nextOpts, ...rest);
+        if (pool.size >= 64) {
+          const oldestKey = pool.keys().next().value;
+          const oldest = pool.get(oldestKey);
+          pool.delete(oldestKey);
+          if (oldest && typeof oldest.close === 'function') {
+            try {
+              oldest.close();
+            } catch (_) {
+              // Fail-open close.
+            }
+          }
+        }
+        pool.set(key, target);
+      }
+      return target;
+    };
+
+    const proxyTransport = {
+      ...initial,
+      unary(service, method, ...callArgs) {
+        const target = resolveTransport(service, method);
+        return target.unary(service, method, ...callArgs);
+      },
+      stream(service, method, ...callArgs) {
+        const target = resolveTransport(service, method);
+        return target.stream(service, method, ...callArgs);
+      },
+      close() {
+        const closers = [];
+        for (const t of pool.values()) {
+          if (t && typeof t.close === 'function') {
+            try {
+              closers.push(t.close());
+            } catch (_) {
+              // Fail-open close.
+            }
+          }
+        }
+        pool.clear();
+        return closers.length > 0 ? closers[0] : undefined;
+      },
+    };
+    return proxyTransport;
+  };
+  wrapped[WRAPPED_SYMBOL] = true;
+  return wrapped;
+}
+
 /**
- * Wraps @apachedubbo/dubbo-node exports (`createDubboTransport`, `createHttpTransport`)
+ * Wraps @apachedubbo/dubbo-node exports (`createTripleTransport`, `createGrpcTransport`,
+ * `createHttpTransport`, `createGrpcWebTransport`, `createDubboTransport`)
  * in a fail-open, idempotent manner so outbound Triple calls transparently use
- * xDS routing and mTLS credentials.
+ * dynamic per-request xDS routing, TLS SNI preservation, and hot-reloading mTLS credentials.
  */
 function wrapDubboNodeExports(exportsObj, agentProvider) {
   if (!exportsObj || (typeof exportsObj !== 'object' && typeof exportsObj !== 'function')) {
     return exportsObj;
   }
-  const targetFns = ['createDubboTransport', 'createHttpTransport'];
-  let wrappedAny = false;
-  for (const fnName of targetFns) {
+
+  let canMutate = true;
+  const wrappedFns = Object.create(null);
+
+  for (const fnName of TARGET_TRANSPORT_FNS) {
     const orig = exportsObj[fnName];
-    if (typeof orig !== 'function' || orig[WRAPPED_SYMBOL]) {
+    if (typeof orig !== 'function') {
       continue;
     }
-    const wrapped = function dubboSdkWrappedTransport(options, ...rest) {
-      const enhanced = enhanceTransportOptions(options, agentProvider);
-      return orig.call(this, enhanced, ...rest);
-    };
-    wrapped[WRAPPED_SYMBOL] = true;
-    try {
-      exportsObj[fnName] = wrapped;
-      wrappedAny = true;
-    } catch (_) {
-      // Handle frozen ESM namespace objects gracefully by returning a shallow proxy.
-      if (!wrappedAny) {
-        return new Proxy(exportsObj, {
-          get(target, prop, receiver) {
-            if (targetFns.includes(prop) && typeof target[prop] === 'function') {
-              return function dubboSdkProxyTransport(options, ...rest) {
-                return target[prop].call(target, enhanceTransportOptions(options, agentProvider), ...rest);
-              };
-            }
-            return Reflect.get(target, prop, receiver);
-          },
-        });
+    if (orig[WRAPPED_SYMBOL]) {
+      wrappedFns[fnName] = orig;
+      continue;
+    }
+    const wrapped = wrapTransportFactory(orig, agentProvider);
+    wrappedFns[fnName] = wrapped;
+    if (canMutate) {
+      try {
+        exportsObj[fnName] = wrapped;
+      } catch (_) {
+        canMutate = false;
       }
     }
+  }
+
+  if (!canMutate) {
+    return new Proxy(exportsObj, {
+      get(target, prop, receiver) {
+        if (Object.prototype.hasOwnProperty.call(wrappedFns, prop)) {
+          return wrappedFns[prop];
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
   }
   return exportsObj;
 }
 
-module.exports = { enhanceTransportOptions, wrapDubboNodeExports };
+module.exports = {
+  TARGET_TRANSPORT_FNS,
+  enhanceTransportOptions,
+  wrapDubboNodeExports,
+};

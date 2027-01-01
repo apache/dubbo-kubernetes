@@ -449,4 +449,151 @@ raise SystemExit("timed out waiting for Python mTLS ADS resolution")
 			t.Fatalf("unexpected Python container output: %s", string(out))
 		}
 	})
+
+	t.Run("NodeJS-Container-ESM-Hook-mTLS", func(t *testing.T) {
+		agentDir := runInitContainer(t, "nodejs")
+		appDir := t.TempDir()
+		pkgDir := filepath.Join(appDir, "node_modules", "@apachedubbo", "dubbo-node")
+		if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+			t.Fatalf("mkdir pkgDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"name":"@apachedubbo/dubbo-node","type":"module","exports":"./index.mjs"}`), 0o644); err != nil {
+			t.Fatalf("write package.json: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(pkgDir, "index.mjs"), []byte(`export function createTripleTransport(opts) { return { opts }; }`), 0o644); err != nil {
+			t.Fatalf("write index.mjs: %v", err)
+		}
+		appSrc := `
+import { createTripleTransport } from '@apachedubbo/dubbo-node';
+const deadline = Date.now() + 15000;
+while (Date.now() < deadline) {
+  const agent = globalThis.__DUBBO_SDK_AGENT__;
+  if (agent && agent.resolveEndpoint(` + fmt.Sprintf("%q", domain) + `, ` + fmt.Sprintf("%q", methodPath) + `)) {
+    const t = createTripleTransport({ baseUrl: 'https://` + domain + `' });
+    if (t.opts.baseUrl === 'https://` + wantAddr + `' &&
+        t.opts.nodeOptions?.servername === '` + serviceHost + `' &&
+        t.opts.nodeOptions?.ca && t.opts.nodeOptions?.cert && t.opts.nodeOptions?.key &&
+        agent.getDetectedCapabilities().includes('dubbo-js-node')) {
+      console.log('NODE_ESM_OK:' + t.opts.baseUrl + '|sni=' + t.opts.nodeOptions.servername);
+      process.exit(0);
+    }
+    throw new Error('unexpected transport options: ' + JSON.stringify({ baseUrl: t.opts.baseUrl, servername: t.opts.nodeOptions?.servername }));
+  }
+  await new Promise(r => setTimeout(r, 200));
+}
+throw new Error('timed out waiting for ESM mTLS ADS sync');
+`
+		if err := os.WriteFile(filepath.Join(appDir, "app.mjs"), []byte(appSrc), 0o644); err != nil {
+			t.Fatalf("write app.mjs: %v", err)
+		}
+		cmd := exec.Command(
+			"docker", "run", "--rm",
+			"--add-host=host.docker.internal:host-gateway",
+			"-v", agentDir+":/var/run/dubbo/sdk-agent:ro",
+			"-v", proxyDir+":/etc/dubbo/proxy:ro",
+			"-v", appDir+":/app:ro",
+			"-w", "/app",
+			"-e", "NODE_OPTIONS=--require /var/run/dubbo/sdk-agent/preload.js",
+			"-e", "DUBBO_SDK_AGENT_BOOTSTRAP=/etc/dubbo/proxy/triple-bootstrap.json",
+			"-e", "DUBBO_CA_ROOT_CERT=/etc/dubbo/proxy/root-cert.pem",
+			"-e", "DUBBO_CERT_CHAIN=/etc/dubbo/proxy/cert-chain.pem",
+			"-e", "DUBBO_PRIVATE_KEY=/etc/dubbo/proxy/key.pem",
+			"node:22-alpine",
+			"node", "/app/app.mjs",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("Node.js ESM container E2E failed: %v\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), "NODE_ESM_OK:https://"+wantAddr+"|sni="+serviceHost) {
+			t.Fatalf("unexpected Node.js ESM container output: %s", string(out))
+		}
+	})
+
+	t.Run("Python-Container-AutoPatch-URL-mTLS", func(t *testing.T) {
+		agentDir := runInitContainer(t, "python")
+		appDir := t.TempDir()
+		tripleDir := filepath.Join(appDir, "dubbo", "protocol", "triple")
+		if err := os.MkdirAll(tripleDir, 0o755); err != nil {
+			t.Fatalf("mkdir tripleDir: %v", err)
+		}
+		for _, p := range []string{
+			filepath.Join(appDir, "dubbo", "__init__.py"),
+			filepath.Join(appDir, "dubbo", "protocol", "__init__.py"),
+			filepath.Join(tripleDir, "__init__.py"),
+		} {
+			if err := os.WriteFile(p, []byte(""), 0o644); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+		}
+		connPy := `
+class URL:
+    def __init__(self, host, port, path="", parameters=None, attributes=None):
+        self.host = host
+        self.port = port
+        self.path = path
+        self.parameters = dict(parameters or {})
+        self.attributes = dict(attributes or {})
+    def replace(self, **changes):
+        return URL(
+            host=changes.get("host", self.host),
+            port=changes.get("port", self.port),
+            path=changes.get("path", self.path),
+            parameters=changes.get("parameters", self.parameters),
+            attributes=changes.get("attributes", self.attributes),
+        )
+
+class TripleClient:
+    def __init__(self, url):
+        self.url = url
+`
+		if err := os.WriteFile(filepath.Join(tripleDir, "connection.py"), []byte(connPy), 0o644); err != nil {
+			t.Fatalf("write connection.py: %v", err)
+		}
+		appPy := `
+import sys, time
+from dubbo_sdk_agent.agent import DubboSdkAgent
+from dubbo.protocol.triple.connection import TripleClient, URL
+
+deadline = time.monotonic() + 15.0
+while time.monotonic() < deadline:
+    agent = DubboSdkAgent.get_instance()
+    if agent is not None and agent.resolve_endpoint(` + fmt.Sprintf("%q", domain) + `, ` + fmt.Sprintf("%q", methodPath) + `) is not None:
+        cli = TripleClient(URL(` + fmt.Sprintf("%q", serviceHost) + `, 50051, "org.apache.dubbo.OrderService"))
+        if (cli.url.host == "10.244.7.42" and cli.url.port == 50051 and
+                cli.url.parameters.get("ssl-enabled") == "true" and
+                cli.url.attributes.get("dubbo.ssl_context") is agent.get_ssl_context() and
+                "dubbo-python-triple" in agent.detected_capabilities):
+            print(f"PYTHON_URL_OK:{cli.url.host}:{cli.url.port}|ssl={cli.url.parameters.get('ssl-enabled')}", flush=True)
+            sys.exit(0)
+        raise RuntimeError(f"unexpected TripleClient url: host={cli.url.host} port={cli.url.port} params={cli.url.parameters}")
+    time.sleep(0.2)
+raise SystemExit("timed out waiting for Python auto-patch URL mTLS ADS sync")
+`
+		if err := os.WriteFile(filepath.Join(appDir, "app.py"), []byte(appPy), 0o644); err != nil {
+			t.Fatalf("write app.py: %v", err)
+		}
+		cmd := exec.Command(
+			"docker", "run", "--rm",
+			"--add-host=host.docker.internal:host-gateway",
+			"-v", agentDir+":/var/run/dubbo/sdk-agent:ro",
+			"-v", proxyDir+":/etc/dubbo/proxy:ro",
+			"-v", appDir+":/app:ro",
+			"-w", "/app",
+			"-e", "PYTHONPATH=/var/run/dubbo/sdk-agent:/app",
+			"-e", "DUBBO_SDK_AGENT_BOOTSTRAP=/etc/dubbo/proxy/triple-bootstrap.json",
+			"-e", "DUBBO_CA_ROOT_CERT=/etc/dubbo/proxy/root-cert.pem",
+			"-e", "DUBBO_CERT_CHAIN=/etc/dubbo/proxy/cert-chain.pem",
+			"-e", "DUBBO_PRIVATE_KEY=/etc/dubbo/proxy/key.pem",
+			"python:3.12-alpine",
+			"python3", "/app/app.py",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("Python auto-patch URL container E2E failed: %v\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), "PYTHON_URL_OK:"+wantAddr+"|ssl=true") {
+			t.Fatalf("unexpected Python auto-patch output: %s", string(out))
+		}
+	})
 }
