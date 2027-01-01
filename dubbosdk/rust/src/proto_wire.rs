@@ -509,18 +509,111 @@ pub fn frame_grpc_message(payload: &[u8]) -> Vec<u8> {
     out
 }
 
+enum TransportStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Read for TransportStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            TransportStream::Plain(s) => s.read(buf),
+            TransportStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for TransportStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            TransportStream::Plain(s) => s.write(buf),
+            TransportStream::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            TransportStream::Plain(s) => s.flush(),
+            TransportStream::Tls(s) => s.flush(),
+        }
+    }
+}
+
 pub struct H2GrpcAdsStream {
-    stream: TcpStream,
+    stream: TransportStream,
     stream_id: u32,
     rx_buf: Vec<u8>,
 }
 
 impl H2GrpcAdsStream {
     pub fn connect(addr: &str, timeout: Duration) -> io::Result<Self> {
-        let mut stream = TcpStream::connect(addr)?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+        let tcp = TcpStream::connect(addr)?;
+        let _ = tcp.set_read_timeout(Some(timeout));
+        let _ = tcp.set_write_timeout(Some(timeout));
+        Self::init_h2(TransportStream::Plain(tcp), "http", addr)
+    }
 
+    pub fn connect_tls(
+        addr: &str,
+        server_name: &str,
+        root_cert_pem: &[u8],
+        cert_chain_pem: &[u8],
+        private_key_pem: &[u8],
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        use std::io::Cursor;
+        use std::sync::Arc;
+        use rustls::pki_types::ServerName;
+
+        let mut root_store = rustls::RootCertStore::empty();
+        let mut root_reader = Cursor::new(root_cert_pem);
+        for cert in rustls_pemfile::certs(&mut root_reader) {
+            let der = cert.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            root_store
+                .add(der)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        }
+
+        let mut cert_reader = Cursor::new(cert_chain_pem);
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+        let mut key_reader = Cursor::new(private_key_pem);
+        let key = rustls_pemfile::private_key(&mut key_reader)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no private key found in PEM"))?;
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?
+            .with_root_certificates(root_store);
+
+        let mut tls_cfg = if certs.is_empty() {
+            builder.with_no_client_auth()
+        } else {
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        };
+        tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+
+        let sni = ServerName::try_from(server_name.to_string())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let conn = rustls::ClientConnection::new(Arc::new(tls_cfg), sni)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+
+        let tcp = TcpStream::connect(addr)?;
+        let _ = tcp.set_read_timeout(Some(timeout));
+        let _ = tcp.set_write_timeout(Some(timeout));
+
+        let tls_stream = rustls::StreamOwned::new(conn, tcp);
+        Self::init_h2(TransportStream::Tls(Box::new(tls_stream)), "https", addr)
+    }
+
+    fn init_h2(mut stream: TransportStream, scheme: &str, authority: &str) -> io::Result<Self> {
         stream.write_all(H2_PREFACE)?;
         stream.write_all(&h2_frame(FRAME_SETTINGS, 0, 0, &[]))?;
         stream.write_all(&h2_frame(
@@ -532,9 +625,9 @@ impl H2GrpcAdsStream {
 
         let hdrs = encode_hpack_literal_headers(&[
             (":method", "POST"),
-            (":scheme", "http"),
+            (":scheme", scheme),
             (":path", ADS_PATH),
-            (":authority", addr),
+            (":authority", authority),
             ("content-type", "application/grpc"),
             ("te", "trailers"),
         ]);

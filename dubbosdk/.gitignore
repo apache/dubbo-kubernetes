@@ -1,5 +1,6 @@
 java/target/
 rust/target/
 rust/Cargo.lock
+!rust/src/bin/
 python/**/__pycache__/
 *.pyc

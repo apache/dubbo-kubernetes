@@ -21,6 +21,7 @@ pub mod proto_wire;
 pub mod xds_client;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use bootstrap::BootstrapConfig;
 use cert_manager::{CertificateManager, PemMaterials};
@@ -28,7 +29,7 @@ use xds_client::{Endpoint, TripleXdsClient};
 
 pub struct DubboSdkAgent {
     pub config: BootstrapConfig,
-    pub cert_manager: Option<CertificateManager>,
+    pub cert_manager: Option<Arc<CertificateManager>>,
     pub xds_client: TripleXdsClient,
 }
 
@@ -38,8 +39,8 @@ impl DubboSdkAgent {
         F: Fn(&str) -> Option<String>,
     {
         let config = BootstrapConfig::load_with(getenv).ok()?;
-        let cert_manager = load_cert_manager_if_present(&config);
-        let xds_client = TripleXdsClient::new(config.clone());
+        let cert_manager = load_cert_manager_if_present(&config).map(Arc::new);
+        let xds_client = TripleXdsClient::with_cert_manager(config.clone(), cert_manager.clone());
         Some(Self {
             config,
             cert_manager,
