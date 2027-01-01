@@ -43,6 +43,7 @@ export const createGrpcTransport = __wrapped.createGrpcTransport;
 export const createHttpTransport = __wrapped.createHttpTransport;
 export const createGrpcWebTransport = __wrapped.createGrpcWebTransport;
 export const createDubboTransport = __wrapped.createDubboTransport;
+export const createDubbo = __wrapped.createDubbo;
 `;
     return {
       format: 'module',

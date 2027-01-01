@@ -342,9 +342,15 @@ class DubboSdkAgentPythonTest(unittest.TestCase):
                     "        )\n"
                     "class TripleClient:\n"
                     "    def __init__(self, url):\n"
-                    "        self.url = url\n",
+                    "        self.url = url\n"
+                    "        self.closed = False\n"
+                    "    async def open_stream(self, headers, *, end_stream=False):\n"
+                    "        return f'{self.url.host}:{self.url.port}'\n"
+                    "    async def aclose(self):\n"
+                    "        self.closed = True\n",
                     encoding="utf-8",
                 )
+                import asyncio
                 import importlib
                 import sys
                 sys.path.insert(0, str(pkg_root))
@@ -357,6 +363,31 @@ class DubboSdkAgentPythonTest(unittest.TestCase):
                     self.assertEqual(client.url.parameters.get("ssl-enabled"), "true")
                     self.assertIs(client.url.attributes.get("dubbo.ssl_context"), agent.get_ssl_context())
                     self.assertIn("dubbo-python-triple", agent.detected_capabilities)
+
+                    # Verify dynamic per-request LB & EDS rotation on open_stream() + aclose().
+                    agent.xds_client.update_snapshot(
+                        XdsSnapshot(
+                            version="v4",
+                            routes_by_domain={
+                                "order.shop.svc.cluster.local:50051": [RouteRule("/", "c1", 100)]
+                            },
+                            endpoints_by_cluster={
+                                "c1": [
+                                    Endpoint("10.30.0.10", 50051, 1, True),
+                                    Endpoint("10.30.0.11", 50051, 1, True),
+                                ]
+                            },
+                        )
+                    )
+                    async def _run_calls() -> tuple[str, str]:
+                        r1 = await client.open_stream([(b":path", b"/OrderService/Create")])
+                        r2 = await client.open_stream([(b":path", b"/OrderService/Create")])
+                        await client.aclose()
+                        return r1, r2
+
+                    r1, r2 = asyncio.run(_run_calls())
+                    self.assertEqual({r1, r2}, {"10.30.0.10:50051", "10.30.0.11:50051"})
+                    self.assertTrue(client.closed)
                 finally:
                     sys.path.remove(str(pkg_root))
                     for k in list(sys.modules.keys()):

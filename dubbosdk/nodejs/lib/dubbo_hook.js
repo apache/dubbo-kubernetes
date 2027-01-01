@@ -175,8 +175,104 @@ function wrapTransportFactory(orig, agentProvider) {
 }
 
 /**
+ * Enhances high-level @apachedubbo/dubbo-node createDubbo().createReference(service, options)
+ * options by resolving target.url entries through xDS and injecting workload mTLS into
+ * connection.tls while preserving TLS SNI (servername).
+ */
+function enhanceReferenceOptions(options, agentProvider) {
+  if (!options || typeof options !== 'object') {
+    return options;
+  }
+  const agent = typeof agentProvider === 'function' ? agentProvider() : agentProvider;
+  if (!agent) {
+    return options;
+  }
+
+  const next = { ...options };
+  let primaryOriginalHost = null;
+  let hasHttps = false;
+
+  const rewriteSingleUrl = (rawUrl) => {
+    if (typeof rawUrl !== 'string' || !rawUrl) {
+      return rawUrl;
+    }
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === 'https:') {
+        hasHttps = true;
+      }
+      const domain = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+      const ep =
+        agent.resolveEndpoint(domain, parsed.pathname || '/') ||
+        agent.resolveEndpoint(parsed.hostname, parsed.pathname || '/');
+      if (ep && ep.host && ep.port) {
+        if (!primaryOriginalHost && ep.host !== parsed.hostname) {
+          primaryOriginalHost = parsed.hostname;
+        }
+        const rewritten = new URL(parsed.toString());
+        rewritten.hostname = ep.host;
+        rewritten.port = String(ep.port);
+        return rewritten.toString().replace(/\/+$/, '');
+      }
+    } catch (_) {
+      // Fail-open on non-standard URLs.
+    }
+    return rawUrl;
+  };
+
+  if (next.target && typeof next.target === 'object' && next.target.url !== undefined) {
+    const nextTarget = { ...next.target };
+    if (typeof nextTarget.url === 'string') {
+      nextTarget.url = rewriteSingleUrl(nextTarget.url);
+    } else if (Array.isArray(nextTarget.url)) {
+      nextTarget.url = nextTarget.url.map(rewriteSingleUrl);
+    }
+    next.target = nextTarget;
+  }
+
+  const tlsOpts = typeof agent.getTlsOptions === 'function' ? agent.getTlsOptions() : null;
+  if (hasHttps && (tlsOpts || primaryOriginalHost)) {
+    const conn = next.connection && typeof next.connection === 'object' ? { ...next.connection } : {};
+    const tls = conn.tls && typeof conn.tls === 'object' ? { ...conn.tls } : {};
+    if (primaryOriginalHost && !tls.servername) {
+      tls.servername = primaryOriginalHost;
+    }
+    if (tlsOpts) {
+      if (!tls.ca && tlsOpts.ca) tls.ca = tlsOpts.ca;
+      if (!tls.cert && tlsOpts.cert) tls.cert = tlsOpts.cert;
+      if (!tls.key && tlsOpts.key) tls.key = tlsOpts.key;
+    }
+    conn.tls = tls;
+    next.connection = conn;
+  }
+
+  return next;
+}
+
+function wrapCreateDubbo(orig, agentProvider) {
+  const wrapped = function dubboSdkWrappedCreateDubbo(options, ...rest) {
+    const app = orig.call(this, options, ...rest);
+    if (!app || typeof app !== 'object') {
+      return app;
+    }
+    if (typeof app.createReference === 'function' && !app.createReference[WRAPPED_SYMBOL]) {
+      const origCreateRef = app.createReference.bind(app);
+      const wrappedCreateRef = function dubboSdkWrappedCreateReference(service, refOpts, ...more) {
+        const enhanced = enhanceReferenceOptions(refOpts, agentProvider);
+        return origCreateRef(service, enhanced, ...more);
+      };
+      wrappedCreateRef[WRAPPED_SYMBOL] = true;
+      app.createReference = wrappedCreateRef;
+    }
+    return app;
+  };
+  wrapped[WRAPPED_SYMBOL] = true;
+  return wrapped;
+}
+
+/**
  * Wraps @apachedubbo/dubbo-node exports (`createTripleTransport`, `createGrpcTransport`,
- * `createHttpTransport`, `createGrpcWebTransport`, `createDubboTransport`)
+ * `createHttpTransport`, `createGrpcWebTransport`, `createDubboTransport`, `createDubbo`)
  * in a fail-open, idempotent manner so outbound Triple calls transparently use
  * dynamic per-request xDS routing, TLS SNI preservation, and hot-reloading mTLS credentials.
  */
@@ -208,6 +304,21 @@ function wrapDubboNodeExports(exportsObj, agentProvider) {
     }
   }
 
+  if (typeof exportsObj.createDubbo === 'function') {
+    const origCreateDubbo = exportsObj.createDubbo;
+    const wrappedDubbo = origCreateDubbo[WRAPPED_SYMBOL]
+      ? origCreateDubbo
+      : wrapCreateDubbo(origCreateDubbo, agentProvider);
+    wrappedFns.createDubbo = wrappedDubbo;
+    if (canMutate) {
+      try {
+        exportsObj.createDubbo = wrappedDubbo;
+      } catch (_) {
+        canMutate = false;
+      }
+    }
+  }
+
   if (!canMutate) {
     return new Proxy(exportsObj, {
       get(target, prop, receiver) {
@@ -224,5 +335,6 @@ function wrapDubboNodeExports(exportsObj, agentProvider) {
 module.exports = {
   TARGET_TRANSPORT_FNS,
   enhanceTransportOptions,
+  enhanceReferenceOptions,
   wrapDubboNodeExports,
 };

@@ -60,6 +60,10 @@ type containerE2EMTLSBundle struct {
 }
 
 func generateContainerMTLSBundle(t *testing.T) *containerE2EMTLSBundle {
+	return generateContainerMTLSBundleWithSANs(t, nil, nil)
+}
+
+func generateContainerMTLSBundleWithSANs(t *testing.T, extraDNS []string, extraIPs []net.IP) *containerE2EMTLSBundle {
 	t.Helper()
 	now := time.Now()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -120,10 +124,12 @@ func generateContainerMTLSBundle(t *testing.T) *containerE2EMTLSBundle {
 		return certPEM, keyPEM
 	}
 
+	dnsNames := append([]string{"host.docker.internal", "dubbod.dubbo-system.svc", "localhost"}, extraDNS...)
+	ipAddrs := append([]net.IP{net.ParseIP("127.0.0.1")}, extraIPs...)
 	srvCertPEM, srvKeyPEM := issueLeaf(
 		2, "dubbod.dubbo-system.svc",
-		[]string{"host.docker.internal", "dubbod.dubbo-system.svc", "localhost"},
-		[]net.IP{net.ParseIP("127.0.0.1")},
+		dnsNames,
+		ipAddrs,
 		"spiffe://cluster.local/ns/dubbo-system/sa/dubbod",
 		x509.ExtKeyUsageServerAuth,
 	)
