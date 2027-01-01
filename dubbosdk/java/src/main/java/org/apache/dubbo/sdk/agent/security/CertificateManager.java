@@ -70,6 +70,8 @@ public final class CertificateManager implements Closeable {
     private final Path rootCertPath;
     private final AtomicReference<X509ExtendedKeyManager> activeKeyManager = new AtomicReference<>();
     private final AtomicReference<X509ExtendedTrustManager> activeTrustManager = new AtomicReference<>();
+    private final X509ExtendedKeyManager reloadableKeyManager = new ReloadableKeyManager(activeKeyManager);
+    private final X509ExtendedTrustManager reloadableTrustManager = new ReloadableTrustManager(activeTrustManager);
     private final AtomicReference<byte[]> lastFingerprint = new AtomicReference<>();
     private final AtomicLong reloadCount = new AtomicLong();
     private final SSLContext sslContext;
@@ -83,8 +85,8 @@ public final class CertificateManager implements Closeable {
         this.sslContext = SSLContext.getInstance("TLS");
         reload();
         this.sslContext.init(
-                new KeyManager[]{new ReloadableKeyManager(activeKeyManager)},
-                new TrustManager[]{new ReloadableTrustManager(activeTrustManager)},
+                new KeyManager[]{reloadableKeyManager},
+                new TrustManager[]{reloadableTrustManager},
                 new SecureRandom());
         this.watcher = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "dubbo-sdk-agent-cert-watcher");
@@ -166,11 +168,11 @@ public final class CertificateManager implements Closeable {
     }
 
     public X509ExtendedKeyManager getKeyManager() {
-        return activeKeyManager.get();
+        return reloadableKeyManager;
     }
 
     public X509ExtendedTrustManager getTrustManager() {
-        return activeTrustManager.get();
+        return reloadableTrustManager;
     }
 
     public Path getCertChainPath() {
