@@ -547,15 +547,50 @@ pub struct H2GrpcAdsStream {
 
 impl H2GrpcAdsStream {
     pub fn connect(addr: &str, timeout: Duration) -> io::Result<Self> {
+        Self::connect_with_headers(addr, addr, ADS_PATH, "application/grpc", timeout)
+    }
+
+    pub fn connect_with_headers(
+        addr: &str,
+        authority: &str,
+        path: &str,
+        content_type: &str,
+        timeout: Duration,
+    ) -> io::Result<Self> {
         let tcp = TcpStream::connect(addr)?;
         let _ = tcp.set_read_timeout(Some(timeout));
         let _ = tcp.set_write_timeout(Some(timeout));
-        Self::init_h2(TransportStream::Plain(tcp), "http", addr)
+        Self::init_h2(TransportStream::Plain(tcp), "http", authority, path, content_type)
     }
 
     pub fn connect_tls(
         addr: &str,
         server_name: &str,
+        root_cert_pem: &[u8],
+        cert_chain_pem: &[u8],
+        private_key_pem: &[u8],
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        Self::connect_tls_with_headers(
+            addr,
+            server_name,
+            addr,
+            ADS_PATH,
+            "application/grpc",
+            root_cert_pem,
+            cert_chain_pem,
+            private_key_pem,
+            timeout,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_tls_with_headers(
+        addr: &str,
+        server_name: &str,
+        authority: &str,
+        path: &str,
+        content_type: &str,
         root_cert_pem: &[u8],
         cert_chain_pem: &[u8],
         private_key_pem: &[u8],
@@ -610,10 +645,22 @@ impl H2GrpcAdsStream {
         let _ = tcp.set_write_timeout(Some(timeout));
 
         let tls_stream = rustls::StreamOwned::new(conn, tcp);
-        Self::init_h2(TransportStream::Tls(Box::new(tls_stream)), "https", addr)
+        Self::init_h2(
+            TransportStream::Tls(Box::new(tls_stream)),
+            "https",
+            authority,
+            path,
+            content_type,
+        )
     }
 
-    fn init_h2(mut stream: TransportStream, scheme: &str, authority: &str) -> io::Result<Self> {
+    fn init_h2(
+        mut stream: TransportStream,
+        scheme: &str,
+        authority: &str,
+        path: &str,
+        content_type: &str,
+    ) -> io::Result<Self> {
         stream.write_all(H2_PREFACE)?;
         stream.write_all(&h2_frame(FRAME_SETTINGS, 0, 0, &[]))?;
         stream.write_all(&h2_frame(
@@ -626,9 +673,9 @@ impl H2GrpcAdsStream {
         let hdrs = encode_hpack_literal_headers(&[
             (":method", "POST"),
             (":scheme", scheme),
-            (":path", ADS_PATH),
+            (":path", path),
             (":authority", authority),
-            ("content-type", "application/grpc"),
+            ("content-type", content_type),
             ("te", "trailers"),
         ]);
         stream.write_all(&h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, &hdrs))?;
@@ -642,10 +689,20 @@ impl H2GrpcAdsStream {
     }
 
     pub fn send_message(&mut self, payload: &[u8]) -> io::Result<()> {
+        self.send_message_with_end(payload, false)
+    }
+
+    pub fn send_message_with_end(&mut self, payload: &[u8], end_stream: bool) -> io::Result<()> {
         let framed = frame_grpc_message(payload);
-        for chunk in framed.chunks(16384) {
+        let chunks: Vec<&[u8]> = framed.chunks(16384).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let flags = if end_stream && i + 1 == chunks.len() {
+                FLAG_END_STREAM
+            } else {
+                0
+            };
             self.stream
-                .write_all(&h2_frame(FRAME_DATA, 0, self.stream_id, chunk))?;
+                .write_all(&h2_frame(FRAME_DATA, flags, self.stream_id, chunk))?;
         }
         self.stream.flush()
     }

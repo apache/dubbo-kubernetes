@@ -175,6 +175,22 @@ impl TripleXdsClient {
         guard.select_endpoint(cluster)
     }
 
+    pub fn list_healthy_endpoints(&self, domain: &str, path: &str) -> Vec<Endpoint> {
+        let guard = match self.snapshot.read() {
+            Ok(g) => g,
+            Err(_) => return Vec::new(),
+        };
+        let cluster = match guard.resolve_cluster(domain, path) {
+            Some(c) => c,
+            None => return Vec::new(),
+        };
+        guard
+            .endpoints_by_cluster
+            .get(cluster)
+            .map(|eps| eps.iter().filter(|e| e.healthy).cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn sync_once(&self) -> bool {
         let raw_uri = self.config.xds_server_uri.trim();
         let use_tls = if raw_uri.starts_with("http://") {

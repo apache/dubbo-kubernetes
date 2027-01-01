@@ -15,13 +15,15 @@
 
 use std::env;
 use std::process;
+use std::time::Duration;
 
+use dubbo_sdk_agent::dubbo_adapter::{DubboRustInvokerBridge, DubboRustRegistryDirectory};
 use dubbo_sdk_agent::DubboSdkAgent;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 4 {
-        eprintln!("usage: ads_probe <xds_addr> <listener_domain> <path>");
+        eprintln!("usage: ads_probe <xds_addr> <listener_domain> <path> [--rpc <payload>]");
         process::exit(2);
     }
     let addr = &args[1];
@@ -40,6 +42,28 @@ fn main() {
         eprintln!("sync_once failed");
         process::exit(1);
     }
+
+    if args.len() >= 6 && args[4] == "--rpc" {
+        let dir = DubboRustRegistryDirectory::new(&agent);
+        let urls = dir.service_urls(domain, "org.apache.dubbo.OrderService");
+        if urls.is_empty() {
+            eprintln!("directory returned no service urls");
+            process::exit(1);
+        }
+        let bridge = DubboRustInvokerBridge::new(&agent);
+        let uri = format!("https://{domain}{path}");
+        match bridge.invoke_unary(&uri, "application/grpc+json", args[5].as_bytes(), Duration::from_secs(5)) {
+            Ok(reply) => {
+                println!("{}", String::from_utf8_lossy(&reply));
+                return;
+            }
+            Err(e) => {
+                eprintln!("invoke_unary failed: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
     match agent.resolve_endpoint(domain, path) {
         Some(ep) => println!("{}", ep.address()),
         None => {
